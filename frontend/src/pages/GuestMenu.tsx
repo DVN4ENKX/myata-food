@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { api } from '@/lib/api'
-import { grams, money, ORDER_STATUS_LABEL } from '@/lib/format'
+import { grams, money, moneyRub, ORDER_STATUS_LABEL } from '@/lib/format'
 import type { CartItem, Category, Dish, GuestTableInfo, Order, PublicMenu } from '@/lib/types'
 import { Button, Empty, ErrorNote, Modal, Pill, Spinner, useToasts, Toasts } from '@/components/ui'
 
@@ -23,11 +23,23 @@ function loadCart(token: string): CartItem[] {
   }
 }
 
+function flattenCategories(categories: Category[]): Category[] {
+  const out: Category[] = []
+  const visit = (list: Category[]) => {
+    for (const cat of list) {
+      out.push(cat)
+      if (cat.children && cat.children.length > 0) visit(cat.children)
+    }
+  }
+  visit(categories)
+  return out
+}
+
 export default function GuestMenu() {
   const { token = '' } = useParams()
   // keyed so that scanning a different table's QR remounts the page with that
   // table's own cart instead of carrying the previous table's items over
-  return <TableMenu token={token} />
+  return <TableMenu key={token} token={token} />
 }
 
 function TableMenu({ token }: { token: string }) {
@@ -52,8 +64,9 @@ function TableMenu({ token }: { token: string }) {
       const data = await api.get<PublicMenu>(`/public/menu/${token}`)
       setMenu(data)
       setError('')
-      if (!activeCategory && data.categories.length > 0) {
-        setActiveCategory(data.categories[0].id)
+      const flat = flattenCategories(data.categories)
+      if (!activeCategory && flat.length > 0) {
+        setActiveCategory(flat[0].id)
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Меню недоступно')
@@ -97,11 +110,16 @@ function TableMenu({ token }: { token: string }) {
     }
   }, [loadMenu, loadTable])
 
+  const allCategories = useMemo(
+    () => (menu ? flattenCategories(menu.categories) : []),
+    [menu],
+  )
+
   const dishes = useMemo(() => {
     if (!menu) return [] as { category: Category; dish: Dish }[]
     const needle = query.trim().toLowerCase()
     const out: { category: Category; dish: Dish }[] = []
-    for (const category of menu.categories) {
+    for (const category of allCategories) {
       for (const dish of category.dishes ?? []) {
         if (!dish.is_available) continue
         if (needle && !`${dish.name} ${dish.description}`.toLowerCase().includes(needle)) continue
@@ -109,7 +127,7 @@ function TableMenu({ token }: { token: string }) {
       }
     }
     return out
-  }, [menu, query])
+  }, [menu, allCategories, query])
 
   const cartCount = cart.reduce((sum, item) => sum + item.quantity, 0)
   const cartTotal = cart.reduce(
@@ -120,9 +138,15 @@ function TableMenu({ token }: { token: string }) {
   const openDish = (dish: Dish) => {
     const defaults: Record<string, string[]> = {}
     for (const group of dish.modifier_groups) {
-      // pre-select exactly min_select options so a required group starts valid
+      // prefer modifiers marked is_default, then fill up to min_select so required groups start valid
+      const preferred = group.modifiers.filter((m) => m.is_default).map((m) => m.id)
+      const chosen = preferred.slice(0, group.max_select)
       const take = Math.min(group.min_select, group.modifiers.length)
-      defaults[group.id] = group.modifiers.slice(0, take).map((m) => m.id)
+      for (const m of group.modifiers) {
+        if (chosen.length >= take) break
+        if (!chosen.includes(m.id)) chosen.push(m.id)
+      }
+      defaults[group.id] = chosen
     }
     setDraft({ dish, quantity: 1, comment: '', modifiers: defaults })
   }
@@ -274,7 +298,7 @@ function TableMenu({ token }: { token: string }) {
                 <div className="guest-order-head">
                   <strong>{order.order_number}</strong>
                   <Pill tone="info">{ORDER_STATUS_LABEL[order.status] ?? order.status}</Pill>
-                  <span className="muted">{money(order.total_amount, menu.settings.currency_symbol)}</span>
+                  <span className="muted">{moneyRub(order.total_amount, menu.settings.currency_symbol)}</span>
                 </div>
                 <ul>
                   {order.items.map((item) => (
@@ -283,7 +307,7 @@ function TableMenu({ token }: { token: string }) {
                         {item.quantity} × {item.dish_name}
                         {item.comment ? <em> — {item.comment}</em> : null}
                       </span>
-                      <span>{money(item.line_total, menu.settings.currency_symbol)}</span>
+                      <span>{moneyRub(item.line_total, menu.settings.currency_symbol)}</span>
                     </li>
                   ))}
                 </ul>
@@ -294,20 +318,22 @@ function TableMenu({ token }: { token: string }) {
       ) : null}
 
       <nav className="guest-tabs">
-        {menu.categories.map((category) => (
-          <button
-            key={category.id}
-            className={category.id === activeCategory ? 'active' : ''}
-            onClick={() => scrollToCategory(category.id)}
-          >
-            {category.name}
-          </button>
-        ))}
+        {allCategories
+          .filter((category) => (category.dishes?.length ?? 0) > 0)
+          .map((category) => (
+            <button
+              key={category.id}
+              className={category.id === activeCategory ? 'active' : ''}
+              onClick={() => scrollToCategory(category.id)}
+            >
+              {category.name}
+            </button>
+          ))}
       </nav>
 
       <main className="guest-body">
         {dishes.length === 0 ? <Empty>Ничего не найдено</Empty> : null}
-        {menu.categories.map((category) => {
+        {allCategories.map((category) => {
           const items = dishes.filter((d) => d.category.id === category.id)
           if (items.length === 0) return null
           return (
@@ -320,7 +346,7 @@ function TableMenu({ token }: { token: string }) {
             >
               <h2>
                 {category.name}
-                <small>{category.dishes?.length ?? 0}</small>
+                <small>{items.length}</small>
               </h2>
               <div className="guest-grid">
                 {items.map(({ dish }) => (
@@ -336,8 +362,12 @@ function TableMenu({ token }: { token: string }) {
                       <h3>{dish.name}</h3>
                       {dish.description ? <p>{dish.description}</p> : null}
                       <div className="dish-meta">
-                        {grams(dish.weight_grams) ? <span>{grams(dish.weight_grams)}</span> : null}
-                        {dish.calories ? <span>{dish.calories} ккал</span> : null}
+                        {menu.settings.show_weights && grams(dish.weight_grams) ? (
+                          <span>{grams(dish.weight_grams)}</span>
+                        ) : null}
+                        {menu.settings.show_calories && dish.calories ? (
+                          <span>{dish.calories} ккал</span>
+                        ) : null}
                         {dish.cooking_minutes ? <span>{dish.cooking_minutes} мин</span> : null}
                       </div>
                       {menu.settings.show_allergens && dish.allergens.length > 0 ? (

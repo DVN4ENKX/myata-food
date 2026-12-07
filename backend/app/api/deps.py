@@ -46,6 +46,8 @@ def get_current_user(db: DbSession, credentials: Credentials) -> User:
     user = db.get(User, user_id)
     if user is None or not user.is_active:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Пользователь отключён")
+    if int(payload.get("ver", 0)) != int(user.token_version or 0):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Токен отозван")
     return user
 
 
@@ -95,6 +97,17 @@ def require_any_flag(*flags: str):
     return Annotated[User, Depends(checker)]
 
 
+def require_all_flags(*flags: str):
+    """Passes only when the user holds every listed capability."""
+
+    def checker(user: CurrentUser) -> User:
+        if not all(can(user, flag) for flag in flags):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Недостаточно прав")
+        return user
+
+    return Annotated[User, Depends(checker)]
+
+
 def require_roles(*roles: Role):
     allowed = set(roles)
 
@@ -124,6 +137,8 @@ OrderEditor = require_flag("can_manage_orders")
 UserAdmin = require_flag("can_manage_users")
 # Reporter gates money and statistics only: a waiter works the floor without it
 Reporter = require_flag("can_view_reports")
+# 1C mutations touch both financial data and catalogue items
+IntegrationEditor = require_all_flags("can_view_reports", "can_manage_menu")
 
 
 def can(user: User, flag: str) -> bool:

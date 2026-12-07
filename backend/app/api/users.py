@@ -6,28 +6,38 @@ from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy import select
 
 from app.api.auth import PERMISSION_DEFAULTS
-from app.api.deps import DbSession, Reporter, UserAdmin
+from app.api.deps import ROLE_LEVEL, DbSession, Reporter, UserAdmin
 from app.core.security import hash_password
 from app.db.base import Role
 from app.models.user import AuditLog, User
 from app.schemas.user import PinReset, UserCreate, UserRead, UserUpdate
+from app.services.audit import record_audit
 
 router = APIRouter(prefix="/admin/users", tags=["admin:users"])
 
 
-def _audit(db, user: User, action: str, entity_type: str, entity_id: str, payload: dict) -> None:
-    import json
+def _actor_level(actor: User) -> int:
+    return ROLE_LEVEL.get(Role(actor.role), -1)
 
-    db.add(
-        AuditLog(
-            user_id=user.id,
-            user_name=user.full_name or user.username,
-            action=action,
-            entity_type=entity_type,
-            entity_id=entity_id,
-            payload=json.dumps(payload, ensure_ascii=False, default=str),
+
+def _ensure_can_assign_role(actor: User, target_role: Role) -> None:
+    if ROLE_LEVEL[target_role] > _actor_level(actor):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Нельзя назначить роль выше собственной",
         )
-    )
+
+
+def _ensure_can_manage_user(actor: User, target: User) -> None:
+    if target.id == actor.id:
+        return
+    actor_lvl = _actor_level(actor)
+    target_lvl = ROLE_LEVEL.get(Role(target.role), -1)
+    if target_lvl > actor_lvl or (target_lvl == actor_lvl and Role(actor.role) != Role.owner):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Недостаточно прав для управления этим сотрудником",
+        )
 
 
 @router.get("", response_model=list[UserRead])
@@ -73,12 +83,14 @@ def audit_log(
 
 @router.post("", response_model=UserRead, status_code=status.HTTP_201_CREATED)
 def create_user(payload: UserCreate, admin: UserAdmin, db: DbSession) -> UserRead:
+    role = Role(payload.role)
+    _ensure_can_assign_role(admin, role)
+
     exists = db.execute(select(User).where(User.username == payload.username)).scalar_one_or_none()
     if exists:
         raise HTTPException(status_code=409, detail="Такой логин уже занят")
 
     data = payload.model_dump(exclude={"password", "pin"})
-    role = Role(payload.role)
     defaults = PERMISSION_DEFAULTS.get(role, {})
     for flag, value in defaults.items():
         if data.get(flag) is None:
@@ -94,7 +106,7 @@ def create_user(payload: UserCreate, admin: UserAdmin, db: DbSession) -> UserRea
 
     db.add(user)
     db.flush()
-    _audit(db, admin, "create", "user", str(user.id), {"username": user.username, "role": user.role})
+    record_audit(db, admin, "create", "user", user.id, {"username": user.username, "role": user.role})
     db.commit()
     db.refresh(user)
     return UserRead.model_validate(user)
@@ -108,28 +120,41 @@ def update_user(
     if user is None:
         raise HTTPException(status_code=404, detail="Сотрудник не найден")
 
+    _ensure_can_manage_user(admin, user)
+
     data = payload.model_dump(exclude_unset=True)
     password = data.pop("password", None)
     pin = data.pop("pin", None)
 
     if user.id == admin.id and data.get("is_active") is False:
         raise HTTPException(status_code=400, detail="Нельзя деактивировать себя")
-    if user.id == admin.id and data.get("role") not in (None, Role.owner, Role.admin):
-        raise HTTPException(status_code=400, detail="Нельзя понизить самого себя")
+    if user.id == admin.id and data.get("role") is not None:
+        new_self_role = Role(data["role"])
+        if ROLE_LEVEL[new_self_role] < _actor_level(admin):
+            raise HTTPException(status_code=400, detail="Нельзя понизить самого себя")
 
-    if data.get("role"):
-        for flag, value in PERMISSION_DEFAULTS.get(Role(data["role"]), {}).items():
+    if data.get("role") is not None:
+        new_role = Role(data["role"])
+        _ensure_can_assign_role(admin, new_role)
+        defaults = PERMISSION_DEFAULTS.get(new_role, {})
+        for flag, value in defaults.items():
             if data.get(flag) is None:
                 data[flag] = value
+        if new_role in (Role.owner, Role.admin):
+            for flag in defaults:
+                data[flag] = True
 
+    revoke_tokens = bool(password or data.get("is_active") is False)
     for field, value in data.items():
         setattr(user, field, value)
     if password:
         user.hashed_password = hash_password(password)
     if pin:
         user.pin_hash = hash_password(pin)
+    if revoke_tokens:
+        user.token_version = (user.token_version or 0) + 1
 
-    _audit(db, admin, "update", "user", str(user.id), {"changes": list(data.keys())})
+    record_audit(db, admin, "update", "user", user.id, {"changes": list(data.keys())})
     db.commit()
     db.refresh(user)
     return UserRead.model_validate(user)
@@ -140,8 +165,9 @@ def set_pin(user_id: uuid.UUID, payload: PinReset, admin: UserAdmin, db: DbSessi
     user = db.get(User, user_id)
     if user is None:
         raise HTTPException(status_code=404, detail="Сотрудник не найден")
+    _ensure_can_manage_user(admin, user)
     user.pin_hash = hash_password(payload.pin)
-    _audit(db, admin, "set_pin", "user", str(user.id), {})
+    record_audit(db, admin, "set_pin", "user", user.id, {})
     db.commit()
     return {"ok": True}
 
@@ -153,7 +179,9 @@ def deactivate_user(user_id: uuid.UUID, admin: UserAdmin, db: DbSession) -> dict
         raise HTTPException(status_code=404, detail="Сотрудник не найден")
     if user.id == admin.id:
         raise HTTPException(status_code=400, detail="Нельзя удалить себя")
+    _ensure_can_manage_user(admin, user)
     user.is_active = False
-    _audit(db, admin, "deactivate", "user", str(user.id), {})
+    user.token_version = (user.token_version or 0) + 1
+    record_audit(db, admin, "deactivate", "user", user.id, {})
     db.commit()
     return {"ok": True}

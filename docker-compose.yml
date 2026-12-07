@@ -8,7 +8,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-myata}
       POSTGRES_DB: ${POSTGRES_DB:-myata_food}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -27,12 +27,17 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-myata}:${POSTGRES_PASSWORD:-myata}@db:5432/${POSTGRES_DB:-myata_food}
       SECRET_KEY: ${SECRET_KEY:-change-me-to-a-long-random-string}
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-720}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-8}
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:5173}
+      API_PUBLIC_URL: ${API_PUBLIC_URL:-}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
+      VENUE_TIMEZONE: ${VENUE_TIMEZONE:-Europe/Moscow}
+      SEED_DEMO_DATA: ${SEED_DEMO_DATA:-true}
     volumes:
       - ./backend/storage:/app/storage
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       db:
         condition: service_healthy
@@ -40,15 +45,13 @@ services:
   web:
     build:
       context: ./frontend
-      args:
-        VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
-        VITE_WS_URL: ${VITE_WS_URL:-ws://localhost:8000}
     container_name: myata-food-web
     restart: unless-stopped
     ports:
       - "5173:80"
     depends_on:
-      - api
+      api:
+        condition: service_healthy
 
 volumes:
   pgdata:

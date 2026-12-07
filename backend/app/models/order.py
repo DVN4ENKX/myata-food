@@ -67,7 +67,17 @@ class Order(Base):
 
     @property
     def pays_total(self) -> Decimal:
-        return (self.total_amount or Decimal(0)) - (self.total_discount or Decimal(0))
+        total = (
+            self.total_amount
+            if isinstance(self.total_amount, Decimal)
+            else Decimal(str(self.total_amount or 0))
+        )
+        discount = (
+            self.total_discount
+            if isinstance(self.total_discount, Decimal)
+            else Decimal(str(self.total_discount or 0))
+        )
+        return total - discount
 
 
 class OrderItem(Base):

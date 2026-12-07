@@ -22,7 +22,8 @@ from app.schemas.order import (
 )
 from app.services import hall as hall_service
 from app.services import orders as order_service
-from app.services.ws import publish_kitchen_order
+from app.services.audit import record_audit
+from app.services.ws import publish_kitchen_order, publish_occupancy_change
 
 router = APIRouter(prefix="/admin/orders", tags=["admin:orders"])
 
@@ -32,6 +33,29 @@ def _load(db, order_id: uuid.UUID) -> Order:
     if order is None:
         raise HTTPException(status_code=404, detail="Заказ не найден")
     return order
+
+
+def _ensure_mutable(order: Order) -> None:
+    if OrderStatus(order.status) in order_service.TERMINAL_STATUSES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Заказ уже закрыт или отменён и не может быть изменён",
+        )
+
+
+def _emit_table_occupancy(db, table_id: uuid.UUID | None) -> None:
+    if table_id is None:
+        return
+    table = db.get(Table, table_id)
+    if table is None:
+        return
+    publish_occupancy_change(
+        {
+            "table_id": str(table.id),
+            "table": table.name,
+            "open_orders": len(order_service.open_orders_for_table(db, table.id)),
+        }
+    )
 
 
 @router.get("", response_model=list[OrderRead])
@@ -86,7 +110,11 @@ def get_order(order_id: uuid.UUID, _: FloorReader, db: DbSession) -> OrderRead:
 
 @router.post("", response_model=OrderRead, status_code=status.HTTP_201_CREATED)
 def create_order(payload: OrderCreate, user: OrderEditor, db: DbSession) -> OrderRead:
-    table = db.get(Table, payload.table_id) if payload.table_id else None
+    table: Table | None = None
+    if payload.table_id is not None:
+        table = db.get(Table, payload.table_id)
+        if table is None:
+            raise HTTPException(status_code=404, detail="Стол не найден")
     session = hall_service.get_active_session(db, table.id) if table else None
 
     order = order_service.create_order(
@@ -105,43 +133,65 @@ def create_order(payload: OrderCreate, user: OrderEditor, db: DbSession) -> Orde
 
     loaded = order_service.load_order(db, order.id)
     result = order_service.order_read(loaded)
-    publish_kitchen_order({"order": result.model_dump(mode="json"), "table": table.name if table else ""})
+    publish_kitchen_order(
+        {"order": result.model_dump(mode="json"), "table": table.name if table else ""}
+    )
+    _emit_table_occupancy(db, table.id if table else None)
     return result
 
 
 @router.patch("/{order_id}", response_model=OrderRead)
 def update_order(
-    order_id: uuid.UUID, payload: OrderUpdate, _: OrderEditor, db: DbSession
+    order_id: uuid.UUID, payload: OrderUpdate, user: OrderEditor, db: DbSession
 ) -> OrderRead:
     order = _load(db, order_id)
+    _ensure_mutable(order)
+
     data = payload.model_dump(exclude_unset=True)
+    if "table_id" in data and data["table_id"] is not None:
+        if db.get(Table, data["table_id"]) is None:
+            raise HTTPException(status_code=404, detail="Стол не найден")
+    if "total_discount" in data and data["total_discount"] is not None:
+        if data["total_discount"] > (order.total_amount or Decimal(0)):
+            raise HTTPException(status_code=400, detail="Скидка не может превышать сумму заказа")
+
     new_status = data.pop("status", None)
+    changed = list(data.keys())
     for field, value in data.items():
         setattr(order, field, value)
     if new_status:
+        changed.append("status")
         order.status = new_status
-        if new_status == OrderStatus.closed and order.closed_at is None:
+        if new_status in order_service.TERMINAL_STATUSES and order.closed_at is None:
             order.closed_at = datetime.now(UTC)
+
+    record_audit(db, user, "update", "order", order.id, {"changes": changed})
     db.commit()
     result = order_service.order_read(_load(db, order_id))
     publish_kitchen_order({"order": result.model_dump(mode="json"), "event": "order.updated"})
+    _emit_table_occupancy(db, order.table_id)
     return result
 
 
 @router.post("/{order_id}/status", response_model=OrderRead)
 def change_status(
-    order_id: uuid.UUID, payload: OrderStatusChange, _: OrderEditor, db: DbSession
+    order_id: uuid.UUID, payload: OrderStatusChange, user: OrderEditor, db: DbSession
 ) -> OrderRead:
     order = _load(db, order_id)
+    _ensure_mutable(order)
+
     order.status = payload.status
-    if payload.status == OrderStatus.closed:
+    if payload.status in order_service.TERMINAL_STATUSES:
         order.closed_at = datetime.now(UTC)
     for item in order.items:
         if payload.status in order_service.ACTIVE_STATUSES:
             item.status = payload.status
+    if payload.status in order_service.TERMINAL_STATUSES:
+        record_audit(db, user, f"status:{payload.status}", "order", order.id, {"note": payload.note})
     db.commit()
     result = order_service.order_read(_load(db, order_id))
     publish_kitchen_order({"order": result.model_dump(mode="json"), "event": "order.status"})
+    _emit_table_occupancy(db, order.table_id)
     return result
 
 
@@ -155,8 +205,6 @@ def next_status(order_id: uuid.UUID, _: OrderEditor, db: DbSession) -> OrderRead
     order.status = nxt
     for item in order.items:
         item.status = nxt
-    if nxt == OrderStatus.served:
-        order.closed_at = order.closed_at or datetime.now(UTC)
     db.commit()
     result = order_service.order_read(_load(db, order_id))
     publish_kitchen_order({"order": result.model_dump(mode="json"), "event": "order.status"})
@@ -168,6 +216,8 @@ def add_items(
     order_id: uuid.UUID, payload: OrderItemAdd, _: OrderEditor, db: DbSession
 ) -> OrderRead:
     order = _load(db, order_id)
+    _ensure_mutable(order)
+
     built = order_service.build_items(db, [payload])
     if not built:
         raise HTTPException(status_code=400, detail="Блюдо недоступно")
@@ -197,17 +247,28 @@ def add_items(
     db.commit()
     result = order_service.order_read(_load(db, order_id))
     publish_kitchen_order({"order": result.model_dump(mode="json"), "event": "order.items"})
+    _emit_table_occupancy(db, order.table_id)
     return result
 
 
 @router.delete("/{order_id}/items/{item_id}", response_model=OrderRead)
 def remove_item(
-    order_id: uuid.UUID, item_id: uuid.UUID, _: OrderEditor, db: DbSession
+    order_id: uuid.UUID, item_id: uuid.UUID, user: OrderEditor, db: DbSession
 ) -> OrderRead:
     order = _load(db, order_id)
+    _ensure_mutable(order)
+
     item = db.get(OrderItem, item_id)
     if item is None or item.order_id != order.id:
         raise HTTPException(status_code=404, detail="Позиция не найдена")
+    record_audit(
+        db,
+        user,
+        "remove_item",
+        "order",
+        order.id,
+        {"item_id": str(item.id), "dish_name": item.dish_name},
+    )
     db.delete(item)
     db.flush()
     order_service.recalc_total(db, order)
@@ -215,15 +276,22 @@ def remove_item(
     # expire_on_commit=False keeps the stale collection in the identity map,
     # so the deleted row would still show up in the response
     db.expire(order, ["items"])
-    return order_service.order_read(_load(db, order_id))
+    result = order_service.order_read(_load(db, order_id))
+    publish_kitchen_order({"order": result.model_dump(mode="json"), "event": "order.items"})
+    _emit_table_occupancy(db, order.table_id)
+    return result
 
 
 @router.post("/{order_id}/cancel", response_model=OrderRead)
-def cancel_order(order_id: uuid.UUID, _: OrderEditor, db: DbSession) -> OrderRead:
+def cancel_order(order_id: uuid.UUID, user: OrderEditor, db: DbSession) -> OrderRead:
     order = _load(db, order_id)
+    _ensure_mutable(order)
+
     order.status = OrderStatus.cancelled
     order.closed_at = datetime.now(UTC)
+    record_audit(db, user, "cancel", "order", order.id, {"order_number": order.order_number})
     db.commit()
     result = order_service.order_read(_load(db, order_id))
     publish_kitchen_order({"order": result.model_dump(mode="json"), "event": "order.cancelled"})
+    _emit_table_occupancy(db, order.table_id)
     return result

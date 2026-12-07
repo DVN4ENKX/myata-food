@@ -86,6 +86,7 @@ class OrderUpdate(BaseModel):
     guests_count: int | None = Field(default=None, ge=1, le=100)
     guest_comment: str | None = Field(default=None, max_length=1000)
     client_name: str | None = Field(default=None, max_length=150)
+    total_discount: Decimal | None = Field(default=None, ge=0)
 
 
 class OrderRead(ORMBase):
@@ -113,6 +114,13 @@ class OrderItemAdd(BaseModel):
     quantity: int = Field(default=1, ge=1, le=99)
     comment: str = Field(default="", max_length=500)
     modifiers: list[CartModifier] = Field(default_factory=list)
+
+    @field_validator("modifiers")
+    @classmethod
+    def _limit_modifiers(cls, v: list[CartModifier]) -> list[CartModifier]:
+        if len(v) > 20:
+            raise ValueError("Слишком много модификаторов")
+        return v
 
 
 class OrderStatusChange(BaseModel):

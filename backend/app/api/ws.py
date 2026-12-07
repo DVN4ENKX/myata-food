@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import uuid
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from app.api.deps import can
 from app.core.security import decode_access_token
 from app.db.session import SessionLocal
 from app.models.user import User
@@ -15,18 +17,16 @@ router = APIRouter(tags=["ws"])
 WS_POLICY_VIOLATION = 1008
 
 
-def _authenticate(websocket: WebSocket) -> User | None:
-    """Browsers cannot set headers on a WebSocket, so the JWT may arrive as
-    a query parameter. Both staff channels carry internal data, so anonymous
-    sockets are rejected before the handshake completes."""
-    token = websocket.query_params.get("token") or ""
-    if not token:
-        header = websocket.headers.get("authorization", "")
-        if header.lower().startswith("bearer "):
-            token = header[7:].strip()
+def _can_subscribe(user: User) -> bool:
+    return any(
+        can(user, flag)
+        for flag in ("can_manage_orders", "can_manage_hall", "can_view_reports")
+    )
 
+
+def _load_ws_user(token: str) -> User | None:
     payload = decode_access_token(token) if token else None
-    if not payload or payload.get("type") != "access":
+    if not payload or payload.get("type") not in ("access", "ws_ticket"):
         return None
     try:
         user_id = uuid.UUID(str(payload.get("sub")))
@@ -40,7 +40,24 @@ def _authenticate(websocket: WebSocket) -> User | None:
         db.close()
     if user is None or not user.is_active:
         return None
+    if int(payload.get("ver", 0)) != int(user.token_version or 0):
+        return None
+    if not _can_subscribe(user):
+        return None
     return user
+
+
+async def _authenticate(websocket: WebSocket) -> User | None:
+    """Browsers cannot set headers on a WebSocket, so a short-lived ticket (or
+    access JWT for legacy clients) may arrive as a query parameter."""
+    token = websocket.query_params.get("ticket") or websocket.query_params.get("token") or ""
+    if not token:
+        header = websocket.headers.get("authorization", "")
+        if header.lower().startswith("bearer "):
+            token = header[7:].strip()
+    if not token:
+        return None
+    return await asyncio.to_thread(_load_ws_user, token)
 
 
 @router.websocket("/ws/{channel}")
@@ -49,7 +66,7 @@ async def websocket_endpoint(websocket: WebSocket, channel: str) -> None:
         await websocket.close(code=WS_POLICY_VIOLATION)
         return
 
-    user = _authenticate(websocket)
+    user = await _authenticate(websocket)
     if user is None:
         await websocket.close(code=WS_POLICY_VIOLATION)
         return
@@ -64,7 +81,7 @@ async def websocket_endpoint(websocket: WebSocket, channel: str) -> None:
         )
         # prime the client with the current state
         if channel == CH_OCCUPANCY:
-            await _send_snapshot(websocket)
+            await _send_snapshot(websocket, include_revenue=can(user, "can_view_reports"))
 
         while True:
             message = await websocket.receive_text()
@@ -78,32 +95,35 @@ async def websocket_endpoint(websocket: WebSocket, channel: str) -> None:
         manager.disconnect(websocket)
 
 
-async def _send_snapshot(websocket: WebSocket) -> None:
+def _build_snapshot(include_revenue: bool) -> dict:
     db = SessionLocal()
     try:
         tables = hall_service.list_tables(db, None, active_only=True)
         rows = hall_service.table_payloads(db, tables)
-        await websocket.send_json(
-            {
-                "event": "occupancy.snapshot",
-                "data": {
-                    "summary": hall_service.summary(db),
-                    "tables": [
-                        {
-                            "id": str(r["table"].id),
-                            "name": r["table"].name,
-                            "status": r["status"],
-                            "hall": r["hall_name"],
-                            "open_orders": r["open_orders"],
-                            "order_total": r["order_total"],
-                        }
-                        for r in rows
-                    ],
-                },
-            }
-        )
+        summary_data = hall_service.summary(db, payloads=rows)
+        if not include_revenue:
+            summary_data = {**summary_data, "revenue_today": 0}
+        return {
+            "summary": summary_data,
+            "tables": [
+                {
+                    "id": str(r["table"].id),
+                    "name": r["table"].name,
+                    "status": r["status"],
+                    "hall": r["hall_name"],
+                    "open_orders": r["open_orders"],
+                    "order_total": r["order_total"],
+                }
+                for r in rows
+            ],
+        }
     finally:
         db.close()
+
+
+async def _send_snapshot(websocket: WebSocket, *, include_revenue: bool = True) -> None:
+    data = await asyncio.to_thread(_build_snapshot, include_revenue)
+    await websocket.send_json({"event": "occupancy.snapshot", "data": data})
 
 
 @router.get("/ws/health")

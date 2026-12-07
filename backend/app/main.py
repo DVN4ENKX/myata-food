@@ -35,34 +35,38 @@ def create_schema() -> None:
     Base.metadata.create_all(bind=engine)
 
 
+def _run_auto_export_once() -> None:
+    db = SessionLocal()
+    try:
+        cfg = onec.get_settings(db)
+        if not cfg.enabled or cfg.auto_export_interval_minutes <= 0:
+            return
+        last = cfg.last_export_at
+        if last and last.tzinfo is None:
+            last = last.replace(tzinfo=UTC)
+        interval = timedelta(minutes=cfg.auto_export_interval_minutes)
+        if last and datetime.now(UTC) - last < interval:
+            return
+        onec.run_export(
+            db,
+            categories=cfg.export_categories,
+            dishes=cfg.export_dishes,
+            modifiers=cfg.export_modifiers,
+            orders=cfg.export_orders,
+            day_closes=cfg.export_day_closes,
+            order_statuses=["closed"],
+            deliver=bool(cfg.endpoint_url),
+        )
+    finally:
+        db.close()
+
+
 async def _auto_export_loop() -> None:
     """Optional periodic push of the menu catalogue to 1C."""
     while True:
         try:
             await asyncio.sleep(300)
-            db = SessionLocal()
-            try:
-                cfg = onec.get_settings(db)
-                if not cfg.enabled or cfg.auto_export_interval_minutes <= 0:
-                    continue
-                last = cfg.last_export_at
-                if last and last.tzinfo is None:
-                    last = last.replace(tzinfo=UTC)
-                interval = timedelta(minutes=cfg.auto_export_interval_minutes)
-                if last and datetime.now(UTC) - last < interval:
-                    continue
-                onec.run_export(
-                    db,
-                    categories=cfg.export_categories,
-                    dishes=cfg.export_dishes,
-                    modifiers=cfg.export_modifiers,
-                    orders=cfg.export_orders,
-                    day_closes=cfg.export_day_closes,
-                    order_statuses=["closed"],
-                    deliver=bool(cfg.endpoint_url),
-                )
-            finally:
-                db.close()
+            await asyncio.to_thread(_run_auto_export_once)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - background task must not die
@@ -74,18 +78,22 @@ async def lifespan(app: FastAPI):
     init_storage()
     set_main_loop(asyncio.get_running_loop())
 
+    if settings.secret_key in ("dev-secret-change-me", "change-me-to-a-long-random-string"):
+        log.warning("SECRET_KEY is using an insecure default value; set SECRET_KEY before production.")
+
     if settings.is_sqlite:
         create_schema()
 
-    db = SessionLocal()
-    try:
-        from app.seed import seed_if_empty
+    if settings.seed_demo_data:
+        db = SessionLocal()
+        try:
+            from app.seed import seed_if_empty
 
-        seed_if_empty(db)
-    except Exception as exc:  # noqa: BLE001 - never block startup on seeding
-        log.warning("seed skipped: %s", exc)
-    finally:
-        db.close()
+            seed_if_empty(db)
+        except Exception as exc:  # noqa: BLE001 - never block startup on seeding
+            log.warning("seed skipped: %s", exc)
+        finally:
+            db.close()
 
     task = asyncio.create_task(_auto_export_loop())
     log.info("%s API ready", settings.project_name)
@@ -152,7 +160,12 @@ def root() -> dict:
     }
 
 
-app.mount("/static", StaticFiles(directory=str(settings.images_path)), name="static")
+init_storage()
+app.mount(
+    "/static",
+    StaticFiles(directory=str(settings.images_path), check_dir=False),
+    name="static",
+)
 
 
 @app.exception_handler(ValueError)

@@ -55,6 +55,7 @@ class UserBase(BaseModel):
 class UserCreate(UserBase):
     # None = "take the default for the role", so creating a manager does not
     # silently hand out owner-level rights
+    username: Username
     password: str = Field(min_length=4, max_length=200)
     pin: str | None = Field(default=None, min_length=4, max_length=12)
     can_manage_menu: bool | None = None
@@ -79,6 +80,13 @@ class UserUpdate(BaseModel):
     notes: str | None = None
     password: str | None = Field(default=None, min_length=4, max_length=200)
     pin: str | None = Field(default=None, min_length=4, max_length=12)
+
+    @field_validator("email")
+    @classmethod
+    def _check_email(cls, v: str | None) -> str | None:
+        if v and not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", v):
+            raise ValueError("Некорректный email")
+        return v
 
 
 class UserRead(ORMBase, UserBase):

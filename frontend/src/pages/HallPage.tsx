@@ -48,6 +48,7 @@ export default function HallPage() {
   const [editing, setEditing] = useState<Table | null>(null)
   const [seatTarget, setSeatTarget] = useState<Table | null>(null)
   const [newTableHall, setNewTableHall] = useState<string>('')
+  const [newHallOpen, setNewHallOpen] = useState(false)
   const canvasRef = useRef<HTMLDivElement | null>(null)
   const drag = useRef<DragState | null>(null)
 
@@ -70,7 +71,12 @@ export default function HallPage() {
 
   useEffect(() => {
     void load()
-  }, [load])
+    const onChange = () => {
+      if (!dirty) void load()
+    }
+    window.addEventListener('myata:occupancy', onChange)
+    return () => window.removeEventListener('myata:occupancy', onChange)
+  }, [load, dirty])
 
   const hall = useMemo(() => halls.find((h) => h.id === hallId) ?? null, [halls, hallId])
   const visible = useMemo(
@@ -125,6 +131,18 @@ export default function HallPage() {
     }
   }
 
+  const createHall = async (payload: Record<string, unknown>) => {
+    try {
+      const created = await api.post<Hall>('/admin/hall/halls', payload)
+      toasts.ok(`Зал «${created.name}» создан`)
+      setNewHallOpen(false)
+      setHallId(created.id)
+      void load()
+    } catch (e) {
+      toasts.error(e instanceof Error ? e.message : 'Ошибка создания зала')
+    }
+  }
+
   const createTable = async (payload: Record<string, unknown>) => {
     try {
       await api.post('/admin/hall/tables', payload)
@@ -144,6 +162,17 @@ export default function HallPage() {
       void load()
     } catch (e) {
       toasts.error(e instanceof Error ? e.message : 'Ошибка сохранения')
+    }
+  }
+
+  const regenerateQr = async (table: Table) => {
+    try {
+      const updated = await api.post<Table>(`/admin/hall/tables/${table.id}/qr/regenerate`)
+      toasts.ok(`QR-код стола ${table.name} перевыпущен`)
+      setEditing(updated)
+      void load()
+    } catch (e) {
+      toasts.error(e instanceof Error ? e.message : 'Ошибка перевыпуска QR')
     }
   }
 
@@ -178,13 +207,18 @@ export default function HallPage() {
           </Select>
           {canEdit ? (
             <>
-              <Button onClick={() => setNewTableHall(hallId)}>+ Стол</Button>
+              <Button onClick={() => setNewHallOpen(true)}>+ Зал</Button>
+              <Button onClick={() => setNewTableHall(hallId)} disabled={!hallId}>
+                + Стол
+              </Button>
               <Button onClick={saveLayout} disabled={!dirty}>
                 Сохранить схему
               </Button>
-              <Button onClick={() => void downloadQrSheet()}>Скачать все QR</Button>
             </>
           ) : null}
+          <Button onClick={() => void downloadQrSheet().catch((e: Error) => toasts.error(e.message))}>
+            Скачать все QR
+          </Button>
           <span className="muted">
             {canEdit ? (dirty ? 'есть несохранённые изменения' : 'схема сохранена') : 'режим просмотра'}
           </span>
@@ -286,15 +320,16 @@ export default function HallPage() {
                         Закрыть
                       </Button>
                     ) : null}
+                    <Button
+                      small
+                      onClick={() => void downloadQrPng(table.id).catch((e: Error) => toasts.error(e.message))}
+                    >
+                      QR
+                    </Button>
                     {canEdit ? (
-                      <>
-                        <Button small onClick={() => setEditing(table)}>
-                          Настроить
-                        </Button>
-                        <Button small onClick={() => void downloadQrPng(table.id)}>
-                          QR
-                        </Button>
-                      </>
+                      <Button small onClick={() => setEditing(table)}>
+                        Настроить
+                      </Button>
                     ) : null}
                   </td>
                 </tr>
@@ -322,6 +357,10 @@ export default function HallPage() {
         ) : null}
       </Modal>
 
+      <Modal open={newHallOpen} title="Новый зал" onClose={() => setNewHallOpen(false)}>
+        <NewHallForm onSubmit={createHall} />
+      </Modal>
+
       <Modal
         open={newTableHall !== ''}
         title="Новый стол"
@@ -339,6 +378,7 @@ export default function HallPage() {
           <EditTableForm
             table={editing}
             onSubmit={(payload) => patchTable(editing.id, payload)}
+            onRegenerateQr={() => void regenerateQr(editing)}
             onDelete={async () => {
               try {
                 await api.del(`/admin/hall/tables/${editing.id}`)
@@ -353,6 +393,47 @@ export default function HallPage() {
         ) : null}
       </Modal>
     </>
+  )
+}
+
+function NewHallForm({ onSubmit }: { onSubmit: (p: Record<string, unknown>) => void }) {
+  const [name, setName] = useState('')
+  const [description, setDescription] = useState('')
+  const [width, setWidth] = useState(1200)
+  const [height, setHeight] = useState(800)
+  return (
+    <div className="stack">
+      <Field label="Название зала">
+        <Input value={name} onChange={(e) => setName(e.target.value)} autoFocus />
+      </Field>
+      <Field label="Описание">
+        <Textarea value={description} onChange={(e) => setDescription(e.target.value)} />
+      </Field>
+      <div className="grid-2">
+        <Field label="Ширина схемы">
+          <Input type="number" min={200} max={10000} value={width} onChange={(e) => setWidth(Number(e.target.value))} />
+        </Field>
+        <Field label="Высота схемы">
+          <Input type="number" min={200} max={10000} value={height} onChange={(e) => setHeight(Number(e.target.value))} />
+        </Field>
+      </div>
+      <div className="row-end">
+        <Button
+          variant="primary"
+          disabled={!name.trim()}
+          onClick={() =>
+            onSubmit({
+              name: name.trim(),
+              description: description.trim(),
+              layout_width: width,
+              layout_height: height,
+            })
+          }
+        >
+          Создать
+        </Button>
+      </div>
+    </div>
   )
 }
 
@@ -424,7 +505,7 @@ function SeatForm({
 function NewTableForm({ hallId, onSubmit }: { hallId: string; onSubmit: (p: Record<string, unknown>) => void }) {
   const [name, setName] = useState('')
   const [seats, setSeats] = useState(2)
-  const [shape, setShape] = useState('rect')
+  const [shape, setShape] = useState<Table['shape']>('rect')
   return (
     <div className="stack">
       <Field label="Название">
@@ -434,10 +515,10 @@ function NewTableForm({ hallId, onSubmit }: { hallId: string; onSubmit: (p: Reco
         <Input type="number" min={1} max={100} value={seats} onChange={(e) => setSeats(Number(e.target.value))} />
       </Field>
       <Field label="Форма">
-        <Select value={shape} onChange={(e) => setShape(e.target.value)}>
+        <Select value={shape} onChange={(e) => setShape(e.target.value as Table['shape'])}>
           <option value="rect">Прямоугольный</option>
+          <option value="square">Квадратный</option>
           <option value="round">Круглый</option>
-          <option value="bar">Барный</option>
         </Select>
       </Field>
       <div className="row-end">
@@ -456,15 +537,17 @@ function NewTableForm({ hallId, onSubmit }: { hallId: string; onSubmit: (p: Reco
 function EditTableForm({
   table,
   onSubmit,
+  onRegenerateQr,
   onDelete,
 }: {
   table: Table
   onSubmit: (p: Record<string, unknown>) => void
+  onRegenerateQr: () => void
   onDelete: () => void
 }) {
   const [name, setName] = useState(table.name)
   const [seats, setSeats] = useState(table.seats)
-  const [shape, setShape] = useState(table.shape)
+  const [shape, setShape] = useState<Table['shape']>(table.shape)
   const [note, setNote] = useState(table.note)
   const [active, setActive] = useState(table.is_active)
   const [externalId, setExternalId] = useState(table.external_id ?? '')
@@ -481,8 +564,8 @@ function EditTableForm({
         <Field label="Форма">
           <Select value={shape} onChange={(e) => setShape(e.target.value as Table['shape'])}>
             <option value="rect">Прямоугольный</option>
+            <option value="square">Квадратный</option>
             <option value="round">Круглый</option>
-            <option value="bar">Барный</option>
           </Select>
         </Field>
       </div>
@@ -494,6 +577,7 @@ function EditTableForm({
       </Field>
       <Toggle checked={active} onChange={setActive} label="Стол активен" />
       <div className="row-end">
+        <Button onClick={onRegenerateQr}>Новый QR</Button>
         <Button variant="danger" onClick={onDelete}>
           Удалить
         </Button>

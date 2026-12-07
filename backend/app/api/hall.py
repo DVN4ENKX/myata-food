@@ -5,10 +5,10 @@ from datetime import UTC, datetime
 
 from fastapi import APIRouter, HTTPException, Query, Response, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DbSession, FloorReader, HallEditor
-from app.core.security import generate_token
 from app.models.hall import Hall, Table, TableSession
 from app.schemas.hall import (
     HallCreate,
@@ -99,7 +99,14 @@ def list_halls(_: FloorReader, db: DbSession, include_inactive: bool = True) -> 
 def create_hall(payload: HallCreate, _: HallEditor, db: DbSession) -> HallRead:
     hall = Hall(**payload.model_dump())
     db.add(hall)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Зал с таким названием уже существует",
+        ) from None
     db.refresh(hall)
     return HallRead.model_validate(hall)
 
@@ -111,7 +118,14 @@ def update_hall(hall_id: uuid.UUID, payload: HallUpdate, _: HallEditor, db: DbSe
         raise HTTPException(status_code=404, detail="Зал не найден")
     for field, value in payload.model_dump(exclude_unset=True).items():
         setattr(hall, field, value)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Зал с таким названием уже существует",
+        ) from None
     db.refresh(hall)
     return HallRead.model_validate(hall)
 
@@ -226,7 +240,7 @@ def delete_table(table_id: uuid.UUID, _: HallEditor, db: DbSession) -> dict:
 @router.get("/tables/{table_id}/qr")
 def table_qr(
     table_id: uuid.UUID,
-    _: HallEditor,
+    _: FloorReader,
     db: DbSession,
     scale: int = Query(8, ge=2, le=24),
 ) -> dict:
@@ -245,7 +259,7 @@ def table_qr(
 @router.get("/tables/{table_id}/qr.png")
 def table_qr_png(
     table_id: uuid.UUID,
-    _: HallEditor,
+    _: FloorReader,
     db: DbSession,
     scale: int = Query(10, ge=2, le=30),
 ) -> Response:
@@ -262,7 +276,7 @@ def table_qr_png(
 def regenerate_qr(table_id: uuid.UUID, _: HallEditor, db: DbSession) -> TableRead:
     """Issue a fresh token - invalidates the old printed sticker."""
     table = get_table(db, table_id)
-    table.qr_token = generate_token(12)
+    table.qr_token = new_table_token()
     table.qr_regenerated_at = datetime.now(UTC)
     db.commit()
     db.refresh(table)
@@ -271,7 +285,7 @@ def regenerate_qr(table_id: uuid.UUID, _: HallEditor, db: DbSession) -> TableRea
 
 @router.get("/qr/sheet")
 def qr_sheet(
-    _: HallEditor,
+    _: FloorReader,
     db: DbSession,
     hall_id: uuid.UUID | None = None,
     columns: int = Query(3, ge=1, le=8),
@@ -290,13 +304,17 @@ def qr_sheet(
 
 
 @router.get("/qr/preview")
-def qr_preview(token: str, scale: int = Query(6, ge=2, le=20)) -> Response:
+def qr_preview(
+    _: FloorReader,
+    token: str = Query(..., min_length=1, max_length=128),
+    scale: int = Query(6, ge=2, le=20),
+) -> Response:
     qr = make_qr(token, size=scale)
     return Response(content=qr.png, media_type="image/png")
 
 
 @router.get("/tables/{table_id}/qr/matrix")
-def table_qr_matrix(table_id: uuid.UUID, _: HallEditor, db: DbSession) -> dict:
+def table_qr_matrix(table_id: uuid.UUID, _: FloorReader, db: DbSession) -> dict:
     table = get_table(db, table_id)
     return qr_matrix(table.qr_token)
 

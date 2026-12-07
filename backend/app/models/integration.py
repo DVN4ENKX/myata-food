@@ -28,7 +28,7 @@ class IntegrationSetting(Base):
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=BaseHelpers.new_id)
 
     enabled: Mapped[bool] = mapped_column(Boolean, default=False)
-    exchange_plan: Mapped[str] = mapped_column(String(120), default="ОбменСФерикой")
+    exchange_plan: Mapped[str] = mapped_column(String(120), default="ОбменMyata")
     endpoint_url: Mapped[str] = mapped_column(String(500), default="")
     login: Mapped[str] = mapped_column(String(120), default="")
     password: Mapped[str] = mapped_column(String(255), default="")

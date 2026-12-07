@@ -12,8 +12,6 @@ dependencies = [
     "pydantic-settings>=2.6.0",
     "python-multipart>=0.0.12",
     "pyjwt>=2.9.0",
-    "passlib[bcrypt]==1.7.4",
-    "bcrypt==4.0.1",
     "segno>=1.6.0",
     "psycopg[binary]>=3.2.0",
     "python-dateutil>=2.9.0",

@@ -100,13 +100,30 @@ def build_tree(categories: list[Category], dishes_by_cat: dict) -> list[Category
     def to_node(cat: Category) -> CategoryTree:
         node = CategoryTree(**category_read(cat).model_dump())
         node.dishes = [dish_read(d) for d in dishes_by_cat.get(cat.id, [])]
+        node.dishes_count = len(node.dishes)
         return node
 
     nodes = {c.id: to_node(c) for c in categories}
+    parent_by_id = {c.id: c.parent_id for c in categories}
+
+    def creates_cycle(cat_id: uuid.UUID, parent_id: uuid.UUID | None) -> bool:
+        seen = {cat_id}
+        cur = parent_id
+        while cur is not None:
+            if cur in seen:
+                return True
+            seen.add(cur)
+            cur = parent_by_id.get(cur)
+        return False
+
     roots: list[CategoryTree] = []
     for cat in categories:
         node = nodes[cat.id]
-        if cat.parent_id and cat.parent_id in nodes:
+        if (
+            cat.parent_id
+            and cat.parent_id in nodes
+            and not creates_cycle(cat.id, cat.parent_id)
+        ):
             nodes[cat.parent_id].children.append(node)
         else:
             roots.append(node)

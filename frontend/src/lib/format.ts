@@ -3,6 +3,12 @@ export function money(kopecks: number | null | undefined, symbol = '₽'): strin
   return `${value.toLocaleString('ru-RU', { minimumFractionDigits: 0, maximumFractionDigits: 2 })} ${symbol}`
 }
 
+/** Formats amounts already expressed in major currency units (e.g. Order.total_amount). */
+export function moneyRub(rubles: number | null | undefined, symbol = '₽'): string {
+  const value = rubles ?? 0
+  return `${value.toLocaleString('ru-RU', { minimumFractionDigits: 0, maximumFractionDigits: 2 })} ${symbol}`
+}
+
 export function plainNumber(kopecks: number | null | undefined): number {
   return (kopecks ?? 0) / 100
 }
@@ -64,6 +70,6 @@ export const ROLE_LABEL: Record<string, string> = {
 
 export const SHAPE_LABEL: Record<string, string> = {
   rect: 'Прямоугольный',
+  square: 'Квадратный',
   round: 'Круглый',
-  bar: 'Барный',
 }

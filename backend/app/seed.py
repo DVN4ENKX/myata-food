@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.security import hash_password
 from app.db.base import Role
 from app.models.hall import Hall, Reservation, Table
@@ -20,8 +21,8 @@ from app.models.menu import (
 )
 from app.models.user import AppSetting, User
 
-ADMIN_USERNAME = "admin"
-ADMIN_PASSWORD = "admin123"
+ADMIN_USERNAME = settings.seed_admin_username
+ADMIN_PASSWORD = settings.seed_admin_password
 MANAGER_USERNAME = "manager"
 MANAGER_PASSWORD = "manager123"
 WAITER_USERNAME = "waiter"
@@ -57,7 +58,7 @@ MENU_SEED: list[tuple[str, str, list[tuple[str, str, int, int, int, int, list[st
             ("Стейк из говядины", "Говядина зернового откорма 250 г, соус демиглас", 1850, 250, 780, 25, [], ["мясо"]),
             ("Курица в сливочном соусе", "Филе курицы, шпинат, сливки", 690, 300, 520, 20, ["молоко"], []),
             ("Рыба по-французски", "Треска в сливках с сыром", 720, 300, 560, 22, ["рыба", "молоко", "глютен"], []),
-            ("Долма", "Виноградные листья с говядиной и рисом", 480, 260, 400, 20, [], ["постное"]),
+            ("Долма", "Виноградные листья с говядиной и рисом", 480, 260, 400, 20, [], ["мясо"]),
         ],
     ),
     (
@@ -67,7 +68,7 @@ MENU_SEED: list[tuple[str, str, list[tuple[str, str, int, int, int, int, list[st
             ("Маргарита", "Томатный соус, моцарелла, базилик", 590, 450, 780, 15, ["молоко", "глютен"], ["вегетарианское"]),
             ("Четыре сыра", "Моцарелла, пармезан, гауда, чеддер", 690, 450, 920, 15, ["молоко", "глютен"], []),
             ("Пепперони", "Пепперони, моцарелла, оливки, халапеньо", 720, 460, 1010, 16, ["молоко", "глютен"], ["острое"]),
-            ("Маргерита с грибами", "Шампиньоны, моцарелла, тимьян", 660, 450, 850, 15, ["молоко", "глютен"], ["вегетарианское"]),
+            ("Маргарита с грибами", "Шампиньоны, моцарелла, тимьян", 660, 450, 850, 15, ["молоко", "глютен"], ["вегетарианское"]),
         ],
     ),
     (
@@ -228,7 +229,7 @@ def _menu(db: Session) -> None:
     extras_group.modifiers = [
         Modifier(name="Двойной эспрессо", price_delta=8000, sort_order=1),
         Modifier(name="Сироп ванильный", price_delta=2000, sort_order=2),
-        Modifier(name="Сискон корица", price_delta=2000, sort_order=3),
+        Modifier(name="Сироп корица", price_delta=2000, sort_order=3),
         Modifier(name="Взбитые сливки", price_delta=3000, sort_order=4),
     ]
 
@@ -237,7 +238,7 @@ def _menu(db: Session) -> None:
     db.flush()
 
     drink_groups = [milk_group, extras_group]
-    main_groups = [size_group, milk_group]
+    main_groups = [size_group]
 
     for cat_order, (cat_name, cat_desc, dishes) in enumerate(MENU_SEED):
         category = Category(
@@ -334,7 +335,7 @@ def _reservations(db: Session) -> None:
                 guests_count=guests,
                 reserved_at=now + timedelta(hours=offset + 1),
                 duration_minutes=120,
-                comment="Окно у окна" if offset == 0 else "",
+                comment="Стол у окна" if offset == 0 else "",
             )
         )
     db.flush()

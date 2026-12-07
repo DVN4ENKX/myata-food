@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
+from app.core.config import settings
 from app.db.base import OrderStatus, TableStatus
 from app.models.hall import (
     Hall,
@@ -24,30 +26,48 @@ ACTIVE_ORDER_STATUSES = (
 )
 
 
+def venue_day_bounds(day: str | None = None, moment: datetime | None = None) -> tuple[datetime, datetime]:
+    """Return [start_utc, end_utc) for a business day in the venue's local timezone."""
+    tz = settings.tzinfo
+    if day:
+        local_start = datetime.fromisoformat(f"{day}T00:00:00").replace(tzinfo=tz)
+    else:
+        now_local = (moment or datetime.now(UTC)).astimezone(tz)
+        local_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    local_end = local_start + timedelta(days=1)
+    return local_start.astimezone(UTC), local_end.astimezone(UTC)
+
+
 def day_bounds(moment: datetime | None = None) -> tuple[datetime, datetime]:
-    moment = moment or datetime.now(UTC)
-    start = moment.replace(hour=0, minute=0, second=0, microsecond=0)
-    return start, start + timedelta(days=1)
+    return venue_day_bounds(moment=moment)
 
 
 def get_active_session(db: Session, table_id: uuid.UUID) -> TableSession | None:
     return db.execute(
         select(TableSession)
+        .options(selectinload(TableSession.opened_by_user))
         .where(TableSession.table_id == table_id, TableSession.ended_at.is_(None))
         .order_by(TableSession.started_at.desc())
         .limit(1)
     ).scalar_one_or_none()
 
 
+def _to_kopecks(amount: Decimal | float | int | None) -> int:
+    if not amount:
+        return 0
+    return int((Decimal(str(amount)) * 100).quantize(Decimal("1")))
+
+
 def _open_order_stats(db: Session, table_ids: list[uuid.UUID]) -> dict[uuid.UUID, tuple[int, int]]:
-    """table_id -> (open order count, open order total in kopecks)"""
+    """table_id -> (open order count, open order payable total in kopecks)"""
     if not table_ids:
         return {}
+    net_expr = Order.total_amount - Order.total_discount
     stmt = (
         select(
             Order.table_id,
             func.count(Order.id),
-            func.coalesce(func.sum(Order.total_amount), 0),
+            func.coalesce(func.sum(net_expr), 0),
         )
         .where(
             Order.table_id.in_(table_ids),
@@ -55,7 +75,7 @@ def _open_order_stats(db: Session, table_ids: list[uuid.UUID]) -> dict[uuid.UUID
         )
         .group_by(Order.table_id)
     )
-    return {row[0]: (row[1], int(row[2])) for row in db.execute(stmt)}
+    return {row[0]: (row[1], max(0, _to_kopecks(row[2]))) for row in db.execute(stmt)}
 
 
 def _next_reservations(db: Session, table_ids: list[uuid.UUID]) -> dict[uuid.UUID, datetime]:
@@ -72,6 +92,24 @@ def _next_reservations(db: Session, table_ids: list[uuid.UUID]) -> dict[uuid.UUI
         .group_by(Reservation.table_id)
     )
     return {row[0]: row[1] for row in db.execute(stmt)}
+
+
+def _imminent_reserved_tables(
+    db: Session, table_ids: list[uuid.UUID], now: datetime
+) -> set[uuid.UUID]:
+    if not table_ids:
+        return set()
+    stmt = (
+        select(Reservation.table_id)
+        .where(
+            Reservation.table_id.in_(table_ids),
+            Reservation.status == "planned",
+            Reservation.reserved_at <= now + timedelta(hours=1),
+            Reservation.reserved_at >= now - timedelta(hours=1),
+        )
+        .distinct()
+    )
+    return {row[0] for row in db.execute(stmt) if row[0] is not None}
 
 
 def table_status(db: Session, table: Table, now: datetime | None = None) -> TableStatus:
@@ -107,13 +145,14 @@ def table_payloads(db: Session, tables: list[Table], now: datetime | None = None
     table_ids = [t.id for t in tables]
     orders = _open_order_stats(db, table_ids)
     resv = _next_reservations(db, table_ids)
+    imminent = _imminent_reserved_tables(db, table_ids, now)
 
     sessions: dict[uuid.UUID, TableSession] = {}
     if table_ids:
         rows = db.execute(
-            select(TableSession).where(
-                TableSession.table_id.in_(table_ids), TableSession.ended_at.is_(None)
-            )
+            select(TableSession)
+            .options(selectinload(TableSession.opened_by_user))
+            .where(TableSession.table_id.in_(table_ids), TableSession.ended_at.is_(None))
         ).scalars()
         for s in rows:
             sessions.setdefault(s.table_id, s)
@@ -121,7 +160,12 @@ def table_payloads(db: Session, tables: list[Table], now: datetime | None = None
     out: list[dict] = []
     for t in tables:
         session = sessions.get(t.id)
-        status = TableStatus(session.status) if session else table_status(db, t, now)
+        if session:
+            status = TableStatus(session.status)
+        elif t.id in imminent:
+            status = TableStatus.reserved
+        else:
+            status = TableStatus.free
         open_count, open_total = orders.get(t.id, (0, 0))
         out.append(
             {
@@ -138,12 +182,22 @@ def table_payloads(db: Session, tables: list[Table], now: datetime | None = None
     return out
 
 
-def summary(db: Session, now: datetime | None = None) -> dict:
+def summary(
+    db: Session,
+    now: datetime | None = None,
+    *,
+    payloads: list[dict] | None = None,
+) -> dict:
     now = now or datetime.now(UTC)
     start, end = day_bounds(now)
 
-    tables = list(db.execute(select(Table).where(Table.is_active.is_(True))).scalars().unique())
-    payloads = table_payloads(db, tables, now)
+    if payloads is None:
+        tables = list(
+            db.execute(
+                select(Table).options(selectinload(Table.hall)).where(Table.is_active.is_(True))
+            ).scalars().unique()
+        )
+        payloads = table_payloads(db, tables, now)
 
     busy = free = reserved = cleaning = 0
     guests = 0
@@ -161,13 +215,20 @@ def summary(db: Session, now: datetime | None = None) -> dict:
         else:
             free += 1
 
+    net_expr = Order.total_amount - Order.total_discount
     revenue = db.execute(
-        select(func.coalesce(func.sum(Order.total_amount), 0)).where(
-            Order.created_at >= start, Order.created_at < end
+        select(func.coalesce(func.sum(net_expr), 0)).where(
+            Order.created_at >= start,
+            Order.created_at < end,
+            Order.status != OrderStatus.cancelled,
         )
     ).scalar()
     orders_today = db.execute(
-        select(func.count(Order.id)).where(Order.created_at >= start, Order.created_at < end)
+        select(func.count(Order.id)).where(
+            Order.created_at >= start,
+            Order.created_at < end,
+            Order.status != OrderStatus.cancelled,
+        )
     ).scalar()
     reservations_today = db.execute(
         select(func.count(Reservation.id)).where(
@@ -175,7 +236,7 @@ def summary(db: Session, now: datetime | None = None) -> dict:
         )
     ).scalar()
 
-    total = len(tables)
+    total = len(payloads)
     percent = round((busy / total) * 100) if total else 0
 
     return {
@@ -187,7 +248,7 @@ def summary(db: Session, now: datetime | None = None) -> dict:
         "seats_total": seats_total,
         "guests_now": guests,
         "occupancy_percent": percent,
-        "revenue_today": int(revenue or 0),
+        "revenue_today": max(0, _to_kopecks(revenue)),
         "orders_today": int(orders_today or 0),
         "active_sessions": busy,
         "reservations_today": int(reservations_today or 0),

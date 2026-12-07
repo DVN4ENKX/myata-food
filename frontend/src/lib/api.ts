@@ -119,6 +119,13 @@ export async function downloadQrSheet(): Promise<void> {
   triggerDownload(blob, 'myata-qr-sheet.svg')
 }
 
+export async function downloadExportXml(logId: string, fileName?: string | null): Promise<void> {
+  const response = await fetch(`/api/admin/integration/1c/exports/${logId}`, { headers: authHeaders() })
+  if (!response.ok) throw await parseError(response)
+  const blob = await response.blob()
+  triggerDownload(blob, fileName || `1c-${logId.slice(0, 8)}.xml`)
+}
+
 export function triggerDownload(blob: Blob, fileName: string): void {
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')

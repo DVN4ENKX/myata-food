@@ -7,7 +7,8 @@ from urllib.parse import quote
 from fastapi import APIRouter, HTTPException, Query, Response
 from sqlalchemy import select
 
-from app.api.deps import DbSession, MenuEditor, Reporter
+from app.api.deps import DbSession, IntegrationEditor, Reporter
+from app.core.security import encrypt_secret
 from app.models.integration import IntegrationLog, SyncMap
 from app.schemas.integration import (
     ExportRequest,
@@ -18,6 +19,7 @@ from app.schemas.integration import (
     OneCPush,
     OneCPushResult,
 )
+from app.services.audit import record_audit
 from app.services.onec import exchange as onec
 
 router = APIRouter(prefix="/admin/integration/1c", tags=["admin:1c"])
@@ -44,15 +46,20 @@ def read_settings(_: Reporter, db: DbSession) -> IntegrationSettingRead:
 
 @router.put("/settings", response_model=IntegrationSettingRead)
 def update_settings(
-    payload: IntegrationSettingUpdate, _: MenuEditor, db: DbSession
+    payload: IntegrationSettingUpdate, user: IntegrationEditor, db: DbSession
 ) -> IntegrationSettingRead:
     row = onec.get_settings(db)
     data = payload.model_dump(exclude_unset=True)
+    if "endpoint_url" in data and data["endpoint_url"] is not None:
+        data["endpoint_url"] = onec.validate_endpoint_url(data["endpoint_url"])
     password = data.pop("password", None)
+    changed = list(data.keys())
     for field, value in data.items():
         setattr(row, field, value)
     if password:
-        row.password = password
+        row.password = encrypt_secret(password)
+        changed.append("password")
+    record_audit(db, user, "update", "integration_1c", row.id, {"changes": changed})
     db.commit()
     db.refresh(row)
     obj = IntegrationSettingRead.model_validate(row)
@@ -81,7 +88,7 @@ def sync_maps(_: Reporter, db: DbSession, limit: int = Query(200, ge=1, le=2000)
 
 
 @router.post("/export", response_model=ExportResult)
-def export_now(payload: ExportRequest, user: MenuEditor, db: DbSession) -> ExportResult:
+def export_now(payload: ExportRequest, user: IntegrationEditor, db: DbSession) -> ExportResult:
     result = onec.run_export(
         db,
         categories=payload.categories,
@@ -95,6 +102,15 @@ def export_now(payload: ExportRequest, user: MenuEditor, db: DbSession) -> Expor
         deliver=payload.deliver,
     )
     log = result["log"]
+    record_audit(
+        db,
+        user,
+        "export",
+        "integration_1c",
+        log.id,
+        {"status": log.status, "deliver": payload.deliver, "entities": log.entities_total},
+    )
+    db.commit()
     if result.get("error"):
         raise HTTPException(status_code=502, detail=result["error"])
     return ExportResult(
@@ -110,7 +126,7 @@ def export_now(payload: ExportRequest, user: MenuEditor, db: DbSession) -> Expor
 
 
 @router.post("/export/preview")
-def export_preview(_: MenuEditor, db: DbSession, limit: int = Query(20, ge=1, le=200)) -> dict:
+def export_preview(_: IntegrationEditor, db: DbSession, limit: int = Query(20, ge=1, le=200)) -> dict:
     nodes = onec.build_package(db, orders=True, day_closes=True)
     trimmed = {k: v[:limit] for k, v in nodes.items()}
     cfg = onec.get_settings(db)
@@ -122,12 +138,13 @@ def export_preview(_: MenuEditor, db: DbSession, limit: int = Query(20, ge=1, le
 @router.get("/exports/{log_id}")
 def download_export(log_id: uuid.UUID, _: Reporter, db: DbSession) -> Response:
     log = db.get(IntegrationLog, log_id)
-    if log is None or log.status != "success":
+    if log is None or log.status != "success" or not log.file_name:
         raise HTTPException(status_code=404, detail="Файл не найден")
     from app.core.config import settings
 
-    path = settings.exports_path / (log.file_name or "")
-    if not log.file_name or not path.is_file():
+    exports_root = settings.exports_path.resolve()
+    path = (exports_root / log.file_name).resolve()
+    if path.parent != exports_root or not path.is_file():
         raise HTTPException(status_code=404, detail="Файл удалён с диска")
     return Response(
         content=path.read_bytes(),
@@ -146,11 +163,19 @@ def export_xml(log_id: uuid.UUID, _: Reporter, db: DbSession) -> dict:
 
 
 @router.post("/push", response_model=OneCPushResult)
-def receive_push(payload: OneCPush, _: Reporter, db: DbSession) -> OneCPushResult:
+def receive_push(payload: OneCPush, user: IntegrationEditor, db: DbSession) -> OneCPushResult:
     """Endpoint for 1C to push reference data into the app."""
-    stats = onec.apply_incoming(db, payload.items)
+    stats = onec.apply_incoming(db, payload.items, user=user)
     cfg = onec.get_settings(db)
     cfg.last_import_at = datetime.now(UTC)
+    record_audit(
+        db,
+        user,
+        "push",
+        "integration_1c",
+        cfg.id,
+        {"accepted": stats["accepted"], "created": stats["created"], "updated": stats["updated"]},
+    )
     db.commit()
     return OneCPushResult(**stats)
 
