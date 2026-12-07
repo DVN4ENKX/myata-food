@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api } from '@/lib/api'
-import { money, minutesSince, ORDER_STATUS_LABEL, TABLE_STATUS_LABEL, time } from '@/lib/format'
+import { money, moneyRub, minutesSince, ORDER_STATUS_LABEL, TABLE_STATUS_LABEL, time } from '@/lib/format'
+import { useAuth } from '@/state/AuthContext'
 import type { OccupancyBoard, Order, Table } from '@/lib/types'
 import { Card, Empty, ErrorNote, Pill, Spinner, Stat, Toasts, useToasts, Button } from '@/components/ui'
 
@@ -14,6 +15,8 @@ function statusTone(status: Table['status']): 'good' | 'warn' | 'bad' | 'default
 
 export default function Dashboard() {
   const toasts = useToasts()
+  const { can } = useAuth()
+  const canViewMoney = can('can_view_reports')
   const [board, setBoard] = useState<OccupancyBoard | null>(null)
   const [orders, setOrders] = useState<Order[]>([])
   const [error, setError] = useState('')
@@ -80,7 +83,11 @@ export default function Dashboard() {
           <Stat label="Гостей сейчас" value={s.guests_now} hint={`мест: ${s.seats_total}`} />
           <Stat label="Свободно" value={s.tables_free} hint={`уборка: ${s.tables_cleaning}`} />
           <Stat label="Брони сегодня" value={board!.reservations_today} tone={board!.reservations_today > 0 ? 'warn' : 'default'} />
-          <Stat label="Выручка" value={money(s.revenue_today)} hint={`заказов: ${s.orders_today}`} tone="good" />
+          {canViewMoney ? (
+            <Stat label="Выручка" value={money(s.revenue_today)} hint={`заказов: ${s.orders_today}`} tone="good" />
+          ) : (
+            <Stat label="Заказов сегодня" value={s.orders_today} />
+          )}
         </div>
 
         <div className="cols">
@@ -160,7 +167,7 @@ export default function Dashboard() {
                     </div>
                     <div className="muted">
                       {order.table_name ?? 'без стола'} · {order.source} · {time(order.created_at)} ·{' '}
-                      {money(order.total_amount)}
+                      {moneyRub(order.total_amount)}
                     </div>
                     <div className="order-items">
                       {order.items.map((item) => (

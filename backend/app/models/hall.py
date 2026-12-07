@@ -9,11 +9,13 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
     Text,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -114,6 +116,16 @@ class TableSession(Base):
 
     table: Mapped[Table] = relationship(back_populates="sessions")
     opened_by_user: Mapped[User | None] = relationship(back_populates="sessions")
+
+    __table_args__ = (
+        Index(
+            "uq_table_sessions_active_table",
+            "table_id",
+            unique=True,
+            sqlite_where=text("ended_at IS NULL"),
+            postgresql_where=text("ended_at IS NULL"),
+        ),
+    )
 
 
 class Reservation(Base):

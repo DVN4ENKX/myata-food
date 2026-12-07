@@ -3,9 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import defaultdict
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
-from uuid import UUID
 
 from fastapi import WebSocket
 
@@ -16,7 +15,7 @@ class ConnectionManager:
     """Fan-out of occupancy / kitchen events to every connected screen."""
 
     def __init__(self) -> None:
-        self._clients: dict[UUID, set[WebSocket]] = defaultdict(set)
+        self._clients: dict[str, set[WebSocket]] = defaultdict(set)
         self._roles: dict[WebSocket, str] = {}
 
     async def connect(self, ws: WebSocket, channel: str, role: str = "staff") -> None:
@@ -103,5 +102,5 @@ publish_occupancy_change = publish_occupancy
 
 
 def ws_timestamp() -> str:
-    return datetime.now().isoformat()
+    return datetime.now(UTC).isoformat()
 

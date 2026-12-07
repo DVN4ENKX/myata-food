@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
-from app.api.deps import DbSession, FloorReader, OrderEditor, Reporter
-from app.db.base import ReservationStatus, TableStatus
+from app.api.deps import DbSession, FloorReader, OrderEditor, Reporter, can
+from app.core.config import settings
+from app.db.base import OrderStatus, ReservationStatus, TableStatus
 from app.models.hall import DayClose, Reservation, Table, TableSession
-from app.models.order import Order
+from app.models.order import Order, OrderItem
 from app.models.user import User
 from app.schemas.hall import (
     CloseTableRequest,
@@ -26,9 +29,16 @@ from app.schemas.hall import (
 )
 from app.services import hall as hall_service
 from app.services import orders as order_service
+from app.services.audit import record_audit
 from app.services.ws import publish_occupancy_change
 
 router = APIRouter(prefix="/admin/occupancy", tags=["admin:occupancy"])
+
+
+def _to_kopecks(amount: Decimal | float | int | None) -> int:
+    if not amount:
+        return 0
+    return int((Decimal(str(amount)) * 100).quantize(Decimal("1")))
 
 
 def _load_table(db, table_id: uuid.UUID) -> Table:
@@ -40,21 +50,68 @@ def _load_table(db, table_id: uuid.UUID) -> Table:
     return table
 
 
-def _pick_free_table(db, guests_count: int) -> uuid.UUID | None:
-    """Smallest free table that fits the party, so bookings get a table."""
-    from app.models.hall import TableSession as _Session
+def _overlapping_reserved_table_ids(
+    db,
+    reserved_at: datetime,
+    duration_minutes: int,
+    *,
+    exclude_reservation_id: uuid.UUID | None = None,
+) -> set[uuid.UUID]:
+    start = reserved_at if reserved_at.tzinfo else reserved_at.replace(tzinfo=UTC)
+    end = start + timedelta(minutes=duration_minutes)
 
-    busy = select(_Session.table_id).where(_Session.ended_at.is_(None))
-    stmt = (
-        select(Table.id)
-        .where(
-            Table.is_active.is_(True),
-            Table.seats >= guests_count,
-            Table.id.notin_(busy),
-        )
-        .order_by(Table.seats, Table.sort_order)
-        .limit(1)
+    stmt = select(Reservation).where(
+        Reservation.status == ReservationStatus.planned,
+        Reservation.table_id.is_not(None),
+        Reservation.reserved_at < end,
+        Reservation.reserved_at >= start - timedelta(days=1),
     )
+    if exclude_reservation_id is not None:
+        stmt = stmt.where(Reservation.id != exclude_reservation_id)
+
+    blocked: set[uuid.UUID] = set()
+    for r in db.execute(stmt).scalars():
+        r_start = r.reserved_at if r.reserved_at.tzinfo else r.reserved_at.replace(tzinfo=UTC)
+        r_end = r_start + timedelta(minutes=r.duration_minutes or 120)
+        if r_start < end and r_end > start and r.table_id is not None:
+            blocked.add(r.table_id)
+    return blocked
+
+
+def _pick_free_table(
+    db,
+    guests_count: int,
+    *,
+    reserved_at: datetime | None = None,
+    duration_minutes: int = 120,
+    check_active_sessions: bool = True,
+) -> uuid.UUID | None:
+    """Smallest free table that fits the party, respecting overlapping bookings."""
+    excluded: set[uuid.UUID] = set()
+    now = datetime.now(UTC)
+
+    if reserved_at is not None:
+        excluded |= _overlapping_reserved_table_ids(db, reserved_at, duration_minutes)
+        r_start = reserved_at if reserved_at.tzinfo else reserved_at.replace(tzinfo=UTC)
+        # Only avoid currently occupied tables if the reservation starts soon
+        if check_active_sessions and r_start <= now + timedelta(hours=2):
+            busy = db.execute(
+                select(TableSession.table_id).where(TableSession.ended_at.is_(None))
+            ).scalars()
+            excluded.update(busy)
+    elif check_active_sessions:
+        busy = db.execute(
+            select(TableSession.table_id).where(TableSession.ended_at.is_(None))
+        ).scalars()
+        excluded.update(busy)
+
+    stmt = select(Table.id).where(
+        Table.is_active.is_(True),
+        Table.seats >= guests_count,
+    )
+    if excluded:
+        stmt = stmt.where(Table.id.notin_(excluded))
+    stmt = stmt.order_by(Table.seats, Table.sort_order).limit(1)
     return db.execute(stmt).scalar_one_or_none()
 
 
@@ -102,7 +159,14 @@ def seat_table(
         guest_name=payload.guest_name,
     )
     db.add(session)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Стол уже занят",
+        ) from None
     hall_service.log_event(
         db,
         table.id,
@@ -146,10 +210,7 @@ def close_table(
     from app.api.hall import table_read
 
     _event(db, table, user)
-    result = table_read(db, table)
-    result.open_orders = 0
-    result.order_total = 0
-    return result
+    return table_read(db, table)
 
 
 @router.post("/tables/{table_id}/update-session", response_model=TableRead)
@@ -175,20 +236,38 @@ def update_session(
 def table_history(
     table_id: uuid.UUID, _: FloorReader, db: DbSession, limit: int = Query(20, ge=1, le=200)
 ) -> list[dict]:
-    rows = db.execute(
-        select(TableSession)
-        .options(selectinload(TableSession.opened_by_user))
-        .where(TableSession.table_id == table_id)
-        .order_by(TableSession.started_at.desc())
-        .limit(limit)
-    ).scalars().unique()
+    rows = list(
+        db.execute(
+            select(TableSession)
+            .options(selectinload(TableSession.opened_by_user))
+            .where(TableSession.table_id == table_id)
+            .order_by(TableSession.started_at.desc())
+            .limit(limit)
+        ).scalars().unique()
+    )
+    session_ids = [s.id for s in rows]
+    stats_by_session: dict[uuid.UUID, tuple[int, int]] = {}
+    if session_ids:
+        net_expr = Order.total_amount - Order.total_discount
+        agg = db.execute(
+            select(
+                Order.table_session_id,
+                func.count(Order.id),
+                func.coalesce(func.sum(net_expr), 0),
+            )
+            .where(
+                Order.table_session_id.in_(session_ids),
+                Order.status != OrderStatus.cancelled,
+            )
+            .group_by(Order.table_session_id)
+        ).all()
+        for sid, cnt, rev in agg:
+            if sid is not None:
+                stats_by_session[sid] = (int(cnt), max(0, _to_kopecks(rev)))
+
     out = []
     for s in rows:
-        orders = db.execute(
-            select(func.count(Order.id), func.coalesce(func.sum(Order.total_amount), 0)).where(
-                Order.table_session_id == s.id
-            )
-        ).one()
+        orders_count, rev_kopecks = stats_by_session.get(s.id, (0, 0))
         out.append(
             {
                 "id": str(s.id),
@@ -202,8 +281,8 @@ def table_history(
                 "opened_by": (s.opened_by_user.full_name or s.opened_by_user.username)
                 if s.opened_by_user
                 else None,
-                "orders_count": orders[0],
-                "revenue": int(orders[1] or 0),
+                "orders_count": orders_count,
+                "revenue": rev_kopecks,
             }
         )
     return out
@@ -214,7 +293,7 @@ def table_history(
 # --------------------------------------------------------------------------
 @router.get("/board", response_model=OccupancyBoard)
 def occupancy_board(
-    _: FloorReader, db: DbSession, hall_id: uuid.UUID | None = None
+    user: FloorReader, db: DbSession, hall_id: uuid.UUID | None = None
 ) -> OccupancyBoard:
     from app.api.hall import session_read
 
@@ -241,7 +320,10 @@ def occupancy_board(
         h.seats_total = payload["seats_total"]
         halls.append(h)
 
-    data = hall_service.summary(db)
+    # Reuse already-computed payloads when viewing the whole venue
+    data = hall_service.summary(db, payloads=rows if hall_id is None else None)
+    if not can(user, "can_view_reports"):
+        data = {**data, "revenue_today": 0}
     return OccupancyBoard(
         generated_at=datetime.now(UTC),
         summary=data,  # type: ignore[arg-type]
@@ -252,8 +334,11 @@ def occupancy_board(
 
 
 @router.get("/summary")
-def quick_summary(_: FloorReader, db: DbSession) -> dict:
-    return hall_service.summary(db)
+def quick_summary(user: FloorReader, db: DbSession) -> dict:
+    data = hall_service.summary(db)
+    if not can(user, "can_view_reports"):
+        data = {**data, "revenue_today": 0}
+    return data
 
 
 # --------------------------------------------------------------------------
@@ -268,10 +353,8 @@ def list_reservations(
 ) -> list[ReservationRead]:
     stmt = select(Reservation).options(selectinload(Reservation.table))
     if day:
-        start = datetime.fromisoformat(f"{day}T00:00:00").replace(tzinfo=UTC)
-        stmt = stmt.where(
-            Reservation.reserved_at >= start, Reservation.reserved_at < start + timedelta(days=1)
-        )
+        start, end = hall_service.venue_day_bounds(day)
+        stmt = stmt.where(Reservation.reserved_at >= start, Reservation.reserved_at < end)
     if status_filter:
         stmt = stmt.where(Reservation.status == status_filter)
     rows = db.execute(stmt.order_by(Reservation.reserved_at)).scalars().unique()
@@ -287,13 +370,23 @@ def list_reservations(
 def create_reservation(
     payload: ReservationCreate, user: OrderEditor, db: DbSession
 ) -> ReservationRead:
-    resv = Reservation(
-        **payload.model_dump(), created_by_user_id=user.id
-    )
-    if resv.table_id is not None and db.get(Table, resv.table_id) is None:
-        raise HTTPException(status_code=400, detail="Стол не найден")
-    if resv.table_id is None:
-        resv.table_id = _pick_free_table(db, resv.guests_count)
+    resv = Reservation(**payload.model_dump(), created_by_user_id=user.id)
+    if resv.table_id is not None:
+        if db.get(Table, resv.table_id) is None:
+            raise HTTPException(status_code=400, detail="Стол не найден")
+        blocked = _overlapping_reserved_table_ids(db, resv.reserved_at, resv.duration_minutes)
+        if resv.table_id in blocked:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Стол уже забронирован на это время",
+            )
+    else:
+        resv.table_id = _pick_free_table(
+            db,
+            resv.guests_count,
+            reserved_at=resv.reserved_at,
+            duration_minutes=resv.duration_minutes,
+        )
     db.add(resv)
     db.commit()
     db.refresh(resv)
@@ -309,7 +402,23 @@ def update_reservation(
     resv = db.get(Reservation, reservation_id)
     if resv is None:
         raise HTTPException(status_code=404, detail="Бронь не найдена")
-    for field, value in payload.model_dump(exclude_unset=True).items():
+    data = payload.model_dump(exclude_unset=True)
+    target_table = data.get("table_id", resv.table_id)
+    target_when = data.get("reserved_at", resv.reserved_at)
+    target_dur = data.get("duration_minutes", resv.duration_minutes)
+    target_status = data.get("status", resv.status)
+    if target_table is not None and target_status == ReservationStatus.planned:
+        if db.get(Table, target_table) is None:
+            raise HTTPException(status_code=400, detail="Стол не найден")
+        blocked = _overlapping_reserved_table_ids(
+            db, target_when, target_dur, exclude_reservation_id=resv.id
+        )
+        if target_table in blocked:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Стол уже забронирован на это время",
+            )
+    for field, value in data.items():
         setattr(resv, field, value)
     db.commit()
     db.refresh(resv)
@@ -327,7 +436,7 @@ def seat_from_reservation(
     if resv is None:
         raise HTTPException(status_code=404, detail="Бронь не найдена")
     if resv.table_id is None:
-        resv.table_id = _pick_free_table(db, resv.guests_count)
+        resv.table_id = _pick_free_table(db, resv.guests_count, check_active_sessions=True)
     if resv.table_id is None:
         raise HTTPException(status_code=400, detail="Нет свободного стола")
 
@@ -345,9 +454,17 @@ def seat_from_reservation(
     )
     resv.status = ReservationStatus.arrived
     db.add(session)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Стол уже занят") from None
     hall_service.log_event(
-        db, table.id, "seated_from_reservation", session_id=session.id, user_id=user.id,
+        db,
+        table.id,
+        "seated_from_reservation",
+        session_id=session.id,
+        user_id=user.id,
         guests_count=resv.guests_count,
     )
     db.commit()
@@ -368,31 +485,35 @@ def delete_reservation(reservation_id: uuid.UUID, _: OrderEditor, db: DbSession)
 # --------------------------------------------------------------------------
 # reports / day close
 # --------------------------------------------------------------------------
+def _today_venue_str() -> str:
+    return datetime.now(UTC).astimezone(settings.tzinfo).strftime("%Y-%m-%d")
+
+
 @router.get("/report/daily", response_model=DailyReport)
 def daily_report(
     _: Reporter, db: DbSession, business_date: str | None = Query(default=None)
 ) -> DailyReport:
-    day = business_date or datetime.now(UTC).strftime("%Y-%m-%d")
+    day = business_date or _today_venue_str()
     return _daily_report(db, day)
 
 
 def _daily_report(db, day: str) -> DailyReport:
-    start = datetime.fromisoformat(f"{day}T00:00:00").replace(tzinfo=UTC)
-    end = start + timedelta(days=1)
+    start, end = hall_service.venue_day_bounds(day)
+    tz = settings.tzinfo
 
     orders = list(
         db.execute(
             select(Order)
-            .options(selectinload(Order.items))
+            .options(selectinload(Order.items).selectinload(OrderItem.modifiers))
             .where(
                 Order.created_at >= start,
                 Order.created_at < end,
-                Order.status != "cancelled",
+                Order.status != OrderStatus.cancelled,
             )
         ).scalars().unique()
     )
 
-    revenue = sum(int((o.total_amount or 0) * 100) for o in orders)
+    revenue = sum(max(0, _to_kopecks(o.pays_total)) for o in orders)
     guests = db.execute(
         select(func.coalesce(func.sum(TableSession.guests_count), 0)).where(
             TableSession.started_at >= start, TableSession.started_at < end
@@ -400,13 +521,15 @@ def _daily_report(db, day: str) -> DailyReport:
     ).scalar()
     tables_used = db.execute(
         select(func.count(func.distinct(Order.table_id))).where(
-            Order.created_at >= start, Order.created_at < end
+            Order.created_at >= start,
+            Order.created_at < end,
+            Order.status != OrderStatus.cancelled,
         )
     ).scalar()
 
     by_source: dict[str, int] = {}
     for o in orders:
-        by_source[o.source] = by_source.get(o.source, 0) + int((o.total_amount or 0) * 100)
+        by_source[o.source] = by_source.get(o.source, 0) + max(0, _to_kopecks(o.pays_total))
 
     top: dict[str, dict] = {}
     for order in orders:
@@ -416,7 +539,7 @@ def _daily_report(db, day: str) -> DailyReport:
                 {"name": item.dish_name, "qty": 0, "revenue": 0},
             )
             entry["qty"] += item.quantity
-            entry["revenue"] += int(item.line_total * 100)
+            entry["revenue"] += _to_kopecks(item.line_total)
     top_dishes = sorted(top.values(), key=lambda x: -x["qty"])[:20]
 
     hourly: dict[int, dict] = {}
@@ -424,10 +547,10 @@ def _daily_report(db, day: str) -> DailyReport:
         created = order.created_at
         if created.tzinfo is None:
             created = created.replace(tzinfo=UTC)
-        hour = created.hour
+        hour = created.astimezone(tz).hour
         entry = hourly.setdefault(hour, {"hour": hour, "orders": 0, "revenue": 0})
         entry["orders"] += 1
-        entry["revenue"] += int((order.total_amount or 0) * 100)
+        entry["revenue"] += max(0, _to_kopecks(order.pays_total))
     hourly_load = [hourly[h] for h in sorted(hourly)]
 
     closed = db.execute(
@@ -454,7 +577,7 @@ def close_day(
     db: DbSession,
     business_date: str | None = Query(default=None),
 ) -> dict:
-    day = business_date or datetime.now(UTC).strftime("%Y-%m-%d")
+    day = business_date or _today_venue_str()
     report = _daily_report(db, day)
     close = db.execute(
         select(DayClose).where(DayClose.business_date == day)
@@ -464,8 +587,18 @@ def close_day(
         db.add(close)
     close.guests_total = report.guests_total
     close.orders_total = report.orders_total
-    close.revenue_total = report.revenue_total / 100
+    close.revenue_total = Decimal(report.revenue_total) / Decimal(100)
     close.closed_at = datetime.now(UTC)
+    close.exported_to_1c = False
+    db.flush()
+    record_audit(
+        db,
+        user,
+        "close_day",
+        "day_close",
+        close.id,
+        {"business_date": day, "revenue_total": report.revenue_total},
+    )
     db.commit()
     return {"ok": True, "business_date": day, **report.model_dump()}
 
@@ -474,20 +607,24 @@ def close_day(
 def staff_load(
     _: Reporter, db: DbSession, business_date: str | None = Query(default=None)
 ) -> list[dict]:
-    day = business_date or datetime.now(UTC).strftime("%Y-%m-%d")
-    start = datetime.fromisoformat(f"{day}T00:00:00").replace(tzinfo=UTC)
-    end = start + timedelta(days=1)
+    day = business_date or _today_venue_str()
+    start, end = hall_service.venue_day_bounds(day)
 
+    net_expr = Order.total_amount - Order.total_discount
     rows = db.execute(
         select(
             User.id,
             User.username,
             User.full_name,
             func.count(Order.id),
-            func.coalesce(func.sum(Order.total_amount), 0),
+            func.coalesce(func.sum(net_expr), 0),
         )
         .join(Order, Order.created_by_user_id == User.id)
-        .where(Order.created_at >= start, Order.created_at < end)
+        .where(
+            Order.created_at >= start,
+            Order.created_at < end,
+            Order.status != OrderStatus.cancelled,
+        )
         .group_by(User.id, User.username, User.full_name)
     ).all()
     return [
@@ -496,7 +633,7 @@ def staff_load(
             "username": r[1],
             "full_name": r[2],
             "orders": r[3],
-            "revenue": int((r[4] or 0) * 100),
+            "revenue": max(0, _to_kopecks(r[4])),
         }
         for r in rows
     ]

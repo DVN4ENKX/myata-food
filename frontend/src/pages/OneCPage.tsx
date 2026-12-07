@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { api } from '@/lib/api'
+import { api, downloadExportXml } from '@/lib/api'
 import { dateTime } from '@/lib/format'
 import type { ExportResult, OneCSettings } from '@/lib/types'
 import {
@@ -75,19 +75,19 @@ export default function OneCPage() {
     }
   }
 
-  const runExport = async () => {
+  const runExport = async (deliver = false) => {
     setExporting(true)
     try {
       const res = await api.post<ExportResult>('/admin/integration/1c/export', {
-        categories: true,
-        dishes: true,
-        modifiers: true,
-        orders: true,
-        day_closes: false,
+        categories: settings?.export_categories ?? true,
+        dishes: settings?.export_dishes ?? true,
+        modifiers: settings?.export_modifiers ?? true,
+        orders: settings?.export_orders ?? true,
+        day_closes: settings?.export_day_closes ?? false,
         order_status: ['new', 'in_progress', 'ready', 'served', 'closed'],
-        deliver: false,
+        deliver,
       })
-      toasts.ok(`Экспорт готов: ${res.file_name}`)
+      toasts.ok(deliver ? `Отправлено в 1С: ${res.file_name}` : `Экспорт готов: ${res.file_name}`)
       void load()
     } catch (e) {
       toasts.error(e instanceof Error ? e.message : 'Ошибка экспорта')
@@ -96,16 +96,9 @@ export default function OneCPage() {
     }
   }
 
-  const downloadXml = async (logId: string) => {
+  const downloadXml = async (row: LogRow) => {
     try {
-      const text = await api.text(`/admin/integration/1c/exports/${logId}/xml`)
-      const blob = new Blob([text], { type: 'application/xml' })
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = `1c-${logId.slice(0, 8)}.xml`
-      link.click()
-      URL.revokeObjectURL(url)
+      await downloadExportXml(row.id, row.file_name)
     } catch (e) {
       toasts.error(e instanceof Error ? e.message : 'Не удалось скачать XML')
     }
@@ -126,9 +119,14 @@ export default function OneCPage() {
                 <Pill tone={settings.enabled ? 'good' : 'bad'}>
                   {settings.enabled ? 'включено' : 'выключено'}
                 </Pill>
-                <Button variant="primary" disabled={exporting} onClick={runExport}>
-                  {exporting ? 'Экспортуем…' : 'Экспортировать в XML'}
+                <Button variant="primary" disabled={exporting} onClick={() => void runExport(false)}>
+                  {exporting ? 'Экспортируем…' : 'Экспортировать в XML'}
                 </Button>
+                {settings.endpoint_url ? (
+                  <Button disabled={exporting} onClick={() => void runExport(true)}>
+                    Отправить в 1С
+                  </Button>
+                ) : null}
               </div>
             </div>
             <SettingsForm settings={settings} onSave={save} />
@@ -172,9 +170,11 @@ export default function OneCPage() {
                     </td>
                     <td className="muted">{row.message}</td>
                     <td>
-                      <Button small onClick={() => downloadXml(row.id)}>
-                        XML
-                      </Button>
+                      {row.direction === 'export' && row.status === 'success' && row.file_name ? (
+                        <Button small onClick={() => void downloadXml(row)}>
+                          XML
+                        </Button>
+                      ) : null}
                     </td>
                   </tr>
                 ))}

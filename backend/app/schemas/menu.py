@@ -80,6 +80,15 @@ class ModifierGroupCreate(ModifierGroupBase):
     modifiers: list[ModifierBase] = []
 
 
+class ModifierGroupUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    min_select: int | None = Field(default=None, ge=0)
+    max_select: int | None = Field(default=None, ge=1)
+    sort_order: int | None = None
+    is_active: bool | None = None
+    modifiers: list[ModifierBase] | None = None
+
+
 class ModifierGroupRead(ORMBase, ModifierGroupBase):
     id: uuid.UUID
     modifiers: list[ModifierRead] = []

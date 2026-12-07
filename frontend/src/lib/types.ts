@@ -1,5 +1,5 @@
 export type Role = 'owner' | 'admin' | 'manager' | 'waiter'
-export type TableShape = 'rect' | 'round' | 'bar'
+export type TableShape = 'rect' | 'square' | 'round'
 export type TableStatus = 'free' | 'reserved' | 'seated' | 'cleaning'
 export type OrderStatus = 'new' | 'in_progress' | 'ready' | 'served' | 'closed' | 'cancelled'
 export type OrderSource = 'qr' | 'hall' | 'waiter'

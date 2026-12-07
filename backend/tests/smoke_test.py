@@ -1,4 +1,4 @@
-﻿"""End-to-end smoke test for the Myata Food API.
+"""End-to-end smoke test for the Myata Food API.
 
 Run against a live server:  python smoke_test.py [base_url]
 """
@@ -527,8 +527,14 @@ step("update user")(lambda: expect(patch(f"/admin/users/{nu['id']}", {"full_name
 step("set new pin")(lambda: post(f"/admin/users/{nu['id']}/reset-pin", {"pin": "9999"}))
 step("cannot deactivate self")(
     lambda: expect(
-        client.delete(f"{API}/admin/users/{users[0]['id']}", headers=H).status_code == 200,
-        "self delete",
+        client.delete(f"{API}/admin/users/{login['user']['id']}", headers=H).status_code == 400,
+        "self delete should return 400",
+    )
+)
+step("deactivate temp user")(
+    lambda: expect(
+        client.delete(f"{API}/admin/users/{nu['id']}", headers=H).status_code == 200,
+        "temp user delete",
     )
 )
 step("audit log")(lambda: expect(get("/admin/users/audit"), "audit"))

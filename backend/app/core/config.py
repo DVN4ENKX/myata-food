@@ -27,6 +27,11 @@ class Settings(BaseSettings):
     secret_key: str = "dev-secret-change-me"
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 720
+    login_rate_limit_attempts: int = 10
+    login_rate_limit_window_seconds: int = 300
+
+    # --- locale / business day ----------------------------------------
+    venue_timezone: str = "Europe/Moscow"
 
     # --- urls ---------------------------------------------------------
     # Base URL guests will reach the menu from (used to build QR codes)
@@ -40,6 +45,7 @@ class Settings(BaseSettings):
     max_upload_mb: int = 8
 
     # --- seed ---------------------------------------------------------
+    seed_demo_data: bool = True
     seed_admin_username: str = "admin"
     seed_admin_password: str = "admin123"
 
@@ -49,6 +55,16 @@ class Settings(BaseSettings):
         if isinstance(v, str):
             return [item.strip() for item in v.split(",") if item.strip()]
         return v
+
+    @property
+    def tzinfo(self):
+        from datetime import UTC
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            return ZoneInfo(self.venue_timezone)
+        except (ZoneInfoNotFoundError, KeyError, ValueError):
+            return UTC
 
     @property
     def storage_path(self) -> Path:

@@ -30,7 +30,8 @@ const FLAGS: { key: 'can_manage_menu' | 'can_manage_hall' | 'can_manage_orders' 
 
 export default function StaffPage() {
   const toasts = useToasts()
-  const { user: me } = useAuth()
+  const { user: me, can } = useAuth()
+  const canViewAudit = can('can_view_reports')
   const [users, setUsers] = useState<User[]>([])
   const [audit, setAudit] = useState<AuditEntry[]>([])
   const [matrix, setMatrix] = useState<PermissionMatrix | null>(null)
@@ -41,21 +42,28 @@ export default function StaffPage() {
 
   const load = useCallback(async () => {
     try {
-      const [u, a, m] = await Promise.all([
+      const [u, m] = await Promise.all([
         api.get<User[]>('/admin/users'),
-        api.get<AuditEntry[]>('/admin/users/audit', { limit: 50 }),
         api.get<PermissionMatrix>('/admin/users/permissions'),
       ])
       setUsers(u)
-      setAudit(a)
       setMatrix(m)
+      if (canViewAudit) {
+        try {
+          setAudit(await api.get<AuditEntry[]>('/admin/users/audit', { limit: 50 }))
+        } catch {
+          setAudit([])
+        }
+      } else {
+        setAudit([])
+      }
       setError('')
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Ошибка загрузки сотрудников')
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [canViewAudit])
 
   useEffect(() => {
     void load()
@@ -180,41 +188,44 @@ export default function StaffPage() {
           </Card>
         ) : null}
 
-        <Card>
-          <div className="card-head">
-            <h2>Журнал действий</h2>
-          </div>
-          {audit.length === 0 ? (
-            <Empty>Журнал пуст</Empty>
-          ) : (
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>Когда</th>
-                  <th>Кто</th>
-                  <th>Действие</th>
-                  <th>Объект</th>
-                </tr>
-              </thead>
-              <tbody>
-                {audit.map((entry) => (
-                  <tr key={entry.id}>
-                    <td>{dateTime(entry.created_at)}</td>
-                    <td>{entry.user}</td>
-                    <td>{entry.action}</td>
-                    <td className="muted">
-                      {entry.entity_type} {entry.entity_id ?? ''}
-                    </td>
+        {canViewAudit ? (
+          <Card>
+            <div className="card-head">
+              <h2>Журнал действий</h2>
+            </div>
+            {audit.length === 0 ? (
+              <Empty>Журнал пуст</Empty>
+            ) : (
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>Когда</th>
+                    <th>Кто</th>
+                    <th>Действие</th>
+                    <th>Объект</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </Card>
+                </thead>
+                <tbody>
+                  {audit.map((entry) => (
+                    <tr key={entry.id}>
+                      <td>{dateTime(entry.created_at)}</td>
+                      <td>{entry.user}</td>
+                      <td>{entry.action}</td>
+                      <td className="muted">
+                        {entry.entity_type} {entry.entity_id ?? ''}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </Card>
+        ) : null}
       </div>
 
       <Modal open={creating} title="Новый сотрудник" onClose={() => setCreating(false)}>
         <UserForm
+          roleDefaults={matrix?.roles}
           onSubmit={async (payload) => {
             try {
               await api.post('/admin/users', payload)
@@ -232,6 +243,7 @@ export default function StaffPage() {
         {editing ? (
           <UserForm
             initial={editing}
+            roleDefaults={matrix?.roles}
             onSubmit={async (payload) => {
               try {
                 await api.patch(`/admin/users/${editing.id}`, payload)
@@ -251,11 +263,18 @@ export default function StaffPage() {
 
 function UserForm({
   initial,
+  roleDefaults,
   onSubmit,
 }: {
   initial?: User
+  roleDefaults?: Record<string, Record<string, boolean>>
   onSubmit: (payload: Record<string, unknown>) => void
 }) {
+  const defaultFlagsFor = (r: Role): Record<string, boolean> => {
+    const preset = roleDefaults?.[r]
+    return Object.fromEntries(FLAGS.map((f) => [f.key, preset ? Boolean(preset[f.key]) : f.key === 'can_manage_orders']))
+  }
+
   const [username, setUsername] = useState(initial?.username ?? '')
   const [fullName, setFullName] = useState(initial?.full_name ?? '')
   const [phone, setPhone] = useState(initial?.phone ?? '')
@@ -265,9 +284,18 @@ function UserForm({
   const [pin, setPin] = useState('')
   const [salary, setSalary] = useState(initial?.salary_percent ?? 0)
   const [notes, setNotes] = useState(initial?.notes ?? '')
-  const [flags, setFlags] = useState<Record<string, boolean>>(
-    Object.fromEntries(FLAGS.map((f) => [f.key, initial?.[f.key] ?? false])),
+  const [flags, setFlags] = useState<Record<string, boolean>>(() =>
+    initial
+      ? Object.fromEntries(FLAGS.map((f) => [f.key, Boolean(initial[f.key])]))
+      : defaultFlagsFor('waiter'),
   )
+
+  const changeRole = (nextRole: Role) => {
+    setRole(nextRole)
+    if (!initial || roleDefaults?.[nextRole]) {
+      setFlags(defaultFlagsFor(nextRole))
+    }
+  }
 
   const submit = () => {
     const payload: Record<string, unknown> = {
@@ -299,7 +327,7 @@ function UserForm({
             <Input value={username} onChange={(e) => setUsername(e.target.value)} autoFocus />
           </Field>
           <Field label="Роль">
-            <Select value={role} onChange={(e) => setRole(e.target.value as Role)}>
+            <Select value={role} onChange={(e) => changeRole(e.target.value as Role)}>
               {Object.entries(ROLE_LABEL).map(([value, label]) => (
                 <option key={value} value={value}>
                   {label}
@@ -336,7 +364,7 @@ function UserForm({
       </div>
       {initial ? (
         <Field label="Роль">
-          <Select value={role} onChange={(e) => setRole(e.target.value as Role)}>
+          <Select value={role} onChange={(e) => changeRole(e.target.value as Role)}>
             {Object.entries(ROLE_LABEL).map(([value, label]) => (
               <option key={value} value={value}>
                 {label}
@@ -353,7 +381,7 @@ function UserForm({
       <Field label="Заметка">
         <Textarea value={notes} onChange={(e) => setNotes(e.target.value)} />
       </Field>
-      <Field label="Индивидуальные доступы" hint="если роль даёт права по умолчанию, оставьте всё как есть">
+      <Field label="Индивидуальные доступы" hint="при смене роли подставляются права по умолчанию">
         <div className="row-wrap">
           {FLAGS.map((flag) => (
             <Toggle

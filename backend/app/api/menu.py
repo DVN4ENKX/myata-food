@@ -4,6 +4,7 @@ import uuid
 
 from fastapi import APIRouter, HTTPException, Query, status
 from sqlalchemy import func, select
+from sqlalchemy.orm import selectinload
 
 from app.api.deps import DbSession, MenuEditor, MenuViewer
 from app.models.menu import Category, Dish, Modifier, ModifierGroup
@@ -21,8 +22,10 @@ from app.schemas.menu import (
     MenuSettingsUpdate,
     ModifierGroupCreate,
     ModifierGroupRead,
+    ModifierGroupUpdate,
     ReorderRequest,
 )
+from app.services.audit import record_audit
 from app.services.menu import (
     build_tree,
     category_read,
@@ -32,11 +35,24 @@ from app.services.menu import (
     get_or_create_menu_settings,
     group_dishes,
     menu_settings_read,
+    modifier_group_read,
     unique_slug,
 )
 from app.services.ws import publish_menu_changed
 
 router = APIRouter(prefix="/admin/menu", tags=["admin:menu"])
+
+
+def _has_category_cycle(db: DbSession, category_id: uuid.UUID, parent_id: uuid.UUID | None) -> bool:
+    seen = {category_id}
+    cur = parent_id
+    while cur is not None:
+        if cur in seen:
+            return True
+        seen.add(cur)
+        parent = db.get(Category, cur)
+        cur = parent.parent_id if parent else None
+    return False
 
 
 # --------------------------------------------------------------------------
@@ -49,11 +65,13 @@ def read_settings(_: MenuViewer, db: DbSession) -> MenuSettingsRead:
 
 @router.put("/settings", response_model=MenuSettingsRead)
 def update_settings(
-    payload: MenuSettingsUpdate, _: MenuEditor, db: DbSession
+    payload: MenuSettingsUpdate, user: MenuEditor, db: DbSession
 ) -> MenuSettingsRead:
     row = get_or_create_menu_settings(db)
-    for field, value in payload.model_dump(exclude_unset=True).items():
+    changes = payload.model_dump(exclude_unset=True)
+    for field, value in changes.items():
         setattr(row, field, value)
+    record_audit(db, user, "update", "menu_settings", row.id, {"changes": list(changes.keys())})
     db.commit()
     db.refresh(row)
     return menu_settings_read(row)
@@ -68,7 +86,7 @@ def list_categories(
     db: DbSession,
     include_inactive: bool = Query(True),
 ) -> list[CategoryRead]:
-    stmt = select(Category)
+    stmt = select(Category).options(selectinload(Category.dishes))
     if not include_inactive:
         stmt = stmt.where(Category.is_active.is_(True))
     rows = list(db.execute(stmt.order_by(Category.sort_order, Category.name)).scalars().unique())
@@ -84,13 +102,17 @@ def categories_tree(_: MenuViewer, db: DbSession) -> list[CategoryTree]:
 
 
 @router.post("/categories", response_model=CategoryRead, status_code=status.HTTP_201_CREATED)
-def create_category(payload: CategoryCreate, _: MenuEditor, db: DbSession) -> CategoryRead:
+def create_category(payload: CategoryCreate, user: MenuEditor, db: DbSession) -> CategoryRead:
+    if payload.parent_id is not None and db.get(Category, payload.parent_id) is None:
+        raise HTTPException(status_code=400, detail="Родительская категория не найдена")
     cat = Category(
         **payload.model_dump(exclude={"parent_id"}),
         slug=unique_slug(db, payload.name),
         parent_id=payload.parent_id,
     )
     db.add(cat)
+    db.flush()
+    record_audit(db, user, "create", "category", cat.id, {"name": cat.name})
     db.commit()
     db.refresh(cat)
     return category_read(cat)
@@ -98,23 +120,29 @@ def create_category(payload: CategoryCreate, _: MenuEditor, db: DbSession) -> Ca
 
 @router.patch("/categories/{category_id}", response_model=CategoryRead)
 def update_category(
-    category_id: uuid.UUID, payload: CategoryUpdate, _: MenuEditor, db: DbSession
+    category_id: uuid.UUID, payload: CategoryUpdate, user: MenuEditor, db: DbSession
 ) -> CategoryRead:
     cat = db.get(Category, category_id)
     if cat is None:
         raise HTTPException(status_code=404, detail="Категория не найдена")
     data = payload.model_dump(exclude_unset=True)
+    if "parent_id" in data and data["parent_id"] is not None:
+        if db.get(Category, data["parent_id"]) is None:
+            raise HTTPException(status_code=400, detail="Родительская категория не найдена")
+        if _has_category_cycle(db, cat.id, data["parent_id"]):
+            raise HTTPException(status_code=400, detail="Обнаружена циклическая вложенность категорий")
     if "name" in data and data["name"] != cat.name:
         cat.slug = unique_slug(db, data["name"], exclude_id=cat.id)
     for field, value in data.items():
         setattr(cat, field, value)
+    record_audit(db, user, "update", "category", cat.id, {"changes": list(data.keys())})
     db.commit()
     db.refresh(cat)
     return category_read(cat)
 
 
 @router.delete("/categories/{category_id}")
-def delete_category(category_id: uuid.UUID, _: MenuEditor, db: DbSession) -> dict:
+def delete_category(category_id: uuid.UUID, user: MenuEditor, db: DbSession) -> dict:
     cat = db.get(Category, category_id)
     if cat is None:
         raise HTTPException(status_code=404, detail="Категория не найдена")
@@ -126,6 +154,7 @@ def delete_category(category_id: uuid.UUID, _: MenuEditor, db: DbSession) -> dic
             status_code=status.HTTP_409_CONFLICT,
             detail=f"В категории есть блюда ({dish_count}). Перенесите их или скройте категорию.",
         )
+    record_audit(db, user, "delete", "category", cat.id, {"name": cat.name})
     db.delete(cat)
     db.commit()
     return {"ok": True}
@@ -146,10 +175,10 @@ def reorder_categories(payload: ReorderRequest, _: MenuEditor, db: DbSession) ->
 # --------------------------------------------------------------------------
 @router.get("/modifier-groups", response_model=list[ModifierGroupRead])
 def list_modifier_groups(_: MenuViewer, db: DbSession) -> list[ModifierGroupRead]:
-    from app.services.menu import modifier_group_read
-
     rows = db.execute(
-        select(ModifierGroup).order_by(ModifierGroup.sort_order, ModifierGroup.name)
+        select(ModifierGroup)
+        .options(selectinload(ModifierGroup.modifiers))
+        .order_by(ModifierGroup.sort_order, ModifierGroup.name)
     ).scalars().unique()
     return [modifier_group_read(g) for g in rows]
 
@@ -158,7 +187,7 @@ def list_modifier_groups(_: MenuViewer, db: DbSession) -> list[ModifierGroupRead
     "/modifier-groups", response_model=ModifierGroupRead, status_code=status.HTTP_201_CREATED
 )
 def create_modifier_group(
-    payload: ModifierGroupCreate, _: MenuEditor, db: DbSession
+    payload: ModifierGroupCreate, user: MenuEditor, db: DbSession
 ) -> ModifierGroupRead:
     group = ModifierGroup(
         name=payload.name,
@@ -170,20 +199,54 @@ def create_modifier_group(
     for m in payload.modifiers:
         group.modifiers.append(Modifier(**m.model_dump()))
     db.add(group)
+    db.flush()
+    record_audit(db, user, "create", "modifier_group", group.id, {"name": group.name})
     db.commit()
     db.refresh(group)
-    from app.services.menu import modifier_group_read
+    return modifier_group_read(group)
 
+
+@router.patch("/modifier-groups/{group_id}", response_model=ModifierGroupRead)
+def update_modifier_group(
+    group_id: uuid.UUID, payload: ModifierGroupUpdate, user: MenuEditor, db: DbSession
+) -> ModifierGroupRead:
+    group = db.execute(
+        select(ModifierGroup)
+        .options(selectinload(ModifierGroup.modifiers))
+        .where(ModifierGroup.id == group_id)
+    ).scalar_one_or_none()
+    if group is None:
+        raise HTTPException(status_code=404, detail="Группа не найдена")
+
+    data = payload.model_dump(exclude_unset=True)
+    mods_payload = data.pop("modifiers", None)
+    for field, value in data.items():
+        setattr(group, field, value)
+
+    if mods_payload is not None:
+        group.modifiers.clear()
+        db.flush()
+        for idx, m in enumerate(mods_payload):
+            mod_data = dict(m)
+            mod_data.setdefault("sort_order", idx)
+            group.modifiers.append(Modifier(**mod_data))
+
+    record_audit(db, user, "update", "modifier_group", group.id, {"name": group.name})
+    db.commit()
+    db.refresh(group)
+    publish_menu_changed()
     return modifier_group_read(group)
 
 
 @router.delete("/modifier-groups/{group_id}")
-def delete_modifier_group(group_id: uuid.UUID, _: MenuEditor, db: DbSession) -> dict:
+def delete_modifier_group(group_id: uuid.UUID, user: MenuEditor, db: DbSession) -> dict:
     group = db.get(ModifierGroup, group_id)
     if group is None:
         raise HTTPException(status_code=404, detail="Группа не найдена")
+    record_audit(db, user, "delete", "modifier_group", group.id, {"name": group.name})
     db.delete(group)
     db.commit()
+    publish_menu_changed()
     return {"ok": True}
 
 
@@ -198,8 +261,6 @@ def list_dishes(
     search: str | None = Query(default=None, max_length=100),
     include_inactive: bool = Query(True),
 ) -> list[DishRead]:
-    from sqlalchemy.orm import selectinload
-
     stmt = select(Dish).options(
         selectinload(Dish.category),
         selectinload(Dish.modifier_groups).selectinload(ModifierGroup.modifiers),
@@ -229,7 +290,7 @@ def get_dish(dish_id: uuid.UUID, _: MenuViewer, db: DbSession) -> DishRead:
 
 
 @router.post("/dishes", response_model=DishRead, status_code=status.HTTP_201_CREATED)
-def create_dish(payload: DishCreate, _: MenuEditor, db: DbSession) -> DishRead:
+def create_dish(payload: DishCreate, user: MenuEditor, db: DbSession) -> DishRead:
     if db.get(Category, payload.category_id) is None:
         raise HTTPException(status_code=400, detail="Категория не найдена")
 
@@ -250,6 +311,7 @@ def create_dish(payload: DishCreate, _: MenuEditor, db: DbSession) -> DishRead:
         )
         dish.modifier_groups = groups
 
+    record_audit(db, user, "create", "dish", dish.id, {"name": dish.name, "price": dish.price})
     db.commit()
     created = fetch_dish(db, dish.id)
     db.refresh(created)
@@ -259,13 +321,17 @@ def create_dish(payload: DishCreate, _: MenuEditor, db: DbSession) -> DishRead:
 
 @router.patch("/dishes/{dish_id}", response_model=DishRead)
 def update_dish(
-    dish_id: uuid.UUID, payload: DishUpdate, _: MenuEditor, db: DbSession
+    dish_id: uuid.UUID, payload: DishUpdate, user: MenuEditor, db: DbSession
 ) -> DishRead:
     dish = fetch_dish(db, dish_id)
     if dish is None:
         raise HTTPException(status_code=404, detail="Блюдо не найдено")
 
     data = payload.model_dump(exclude_unset=True)
+    if "category_id" in data and data["category_id"] is not None:
+        if db.get(Category, data["category_id"]) is None:
+            raise HTTPException(status_code=400, detail="Категория не найдена")
+    changed_fields = list(data.keys())
     if "allergens" in data:
         dish.allergens = dump_json_list(data.pop("allergens"))
     if "tags" in data:
@@ -279,6 +345,7 @@ def update_dish(
             db.execute(select(ModifierGroup).where(ModifierGroup.id.in_(group_ids))).scalars()
         )
 
+    record_audit(db, user, "update", "dish", dish.id, {"changes": changed_fields, "price": dish.price})
     db.commit()
     updated = fetch_dish(db, dish_id)
     db.refresh(updated)
@@ -288,12 +355,13 @@ def update_dish(
 
 @router.post("/dishes/{dish_id}/availability")
 def set_availability(
-    dish_id: uuid.UUID, payload: AvailabilitySet, _: MenuEditor, db: DbSession
+    dish_id: uuid.UUID, payload: AvailabilitySet, user: MenuEditor, db: DbSession
 ) -> dict:
     dish = db.get(Dish, dish_id)
     if dish is None:
         raise HTTPException(status_code=404, detail="Блюдо не найдено")
     dish.is_available = payload.is_available
+    record_audit(db, user, "availability", "dish", dish.id, {"is_available": dish.is_available})
     db.commit()
     publish_menu_changed()
     return {"ok": True, "is_available": dish.is_available}
@@ -301,7 +369,7 @@ def set_availability(
 
 @router.post("/dishes/bulk-availability")
 def bulk_availability(
-    payload: BulkAvailability, _: MenuEditor, db: DbSession
+    payload: BulkAvailability, user: MenuEditor, db: DbSession
 ) -> dict:
     """Stop-the-line switch when an ingredient runs out."""
 
@@ -312,16 +380,25 @@ def bulk_availability(
     )
     for d in found:
         d.is_available = payload.is_available
+    record_audit(
+        db,
+        user,
+        "bulk_availability",
+        "dish",
+        None,
+        {"count": len(found), "is_available": payload.is_available},
+    )
     db.commit()
     publish_menu_changed()
     return {"ok": True, "updated": len(found)}
 
 
 @router.delete("/dishes/{dish_id}")
-def delete_dish(dish_id: uuid.UUID, _: MenuEditor, db: DbSession) -> dict:
+def delete_dish(dish_id: uuid.UUID, user: MenuEditor, db: DbSession) -> dict:
     dish = db.get(Dish, dish_id)
     if dish is None:
         raise HTTPException(status_code=404, detail="Блюдо не найдено")
+    record_audit(db, user, "delete", "dish", dish.id, {"name": dish.name})
     db.delete(dish)
     db.commit()
     publish_menu_changed()

@@ -75,10 +75,12 @@ export default function MenuPage() {
 
   const toggleAvailability = async (dish: Dish) => {
     try {
-      const updated = await api.post<Dish>(`/admin/menu/dishes/${dish.id}/availability`, {
-        is_available: !dish.is_available,
-      })
-      setDishes((prev) => prev.map((d) => (d.id === dish.id ? updated : d)))
+      const res = await api.post<{ ok: boolean; is_available: boolean }>(
+        `/admin/menu/dishes/${dish.id}/availability`,
+        { is_available: !dish.is_available },
+      )
+      setDishes((prev) => prev.map((d) => (d.id === dish.id ? { ...d, is_available: res.is_available } : d)))
+      void api.get<MenuStats>('/admin/menu/stats').then(setStats).catch(() => {})
     } catch (e) {
       toasts.error(e instanceof Error ? e.message : 'Ошибка')
     }
@@ -286,20 +288,21 @@ export default function MenuPage() {
           <Card>
             <div className="card-head">
               <h2>Стоп-лист</h2>
-              <div className="row-wrap">
-                <Button
-                  small
-                  onClick={() => setAllAvailability(dishes.map((d) => d.id).filter((_, i) => i % 2 === 0), false)}
-                >
-                  Положить чётные
-                </Button>
-                <Button
-                  small
-                  onClick={() => setAllAvailability(dishes.map((d) => d.id).filter((_, i) => i % 2 === 0), true)}
-                >
-                  Вернуть чётные
-                </Button>
-              </div>
+              {dishes.some((d) => !d.is_available) ? (
+                <div className="row-wrap">
+                  <Button
+                    small
+                    onClick={() =>
+                      setAllAvailability(
+                        dishes.filter((d) => !d.is_available).map((d) => d.id),
+                        true,
+                      )
+                    }
+                  >
+                    Вернуть все в меню
+                  </Button>
+                </div>
+              ) : null}
             </div>
             {dishes.filter((d) => !d.is_available).length === 0 ? (
               <Empty>Сейчас все блюда доступны</Empty>
@@ -410,7 +413,7 @@ export default function MenuPage() {
             initial={editGroup}
             onSubmit={async (payload) => {
               try {
-                await api.post('/admin/menu/modifier-groups', payload)
+                await api.patch(`/admin/menu/modifier-groups/${editGroup.id}`, payload)
                 toasts.ok('Группа сохранена')
                 setEditGroup(null)
                 void load()
